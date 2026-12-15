@@ -1,0 +1,721 @@
+from __future__ import annotations
+
+import json
+import os
+import uuid
+import hashlib
+import secrets
+import hmac
+import base64
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+import jwt
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, WebSocket, WebSocketDisconnect, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from sqlalchemy import (
+    create_engine, Column, Integer, String, Boolean, DateTime, Text, ForeignKey,
+    UniqueConstraint, JSON, or_
+)
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(ROOT / ".env")
+FRONTEND_DIR = ROOT / "frontend"
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(ROOT / "backend" / "uploads")))
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'backend' / 'wormakh.db'}")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+SECRET_KEY = os.getenv("SECRET_KEY", "CHANGE_THIS_LOCAL_DEVELOPMENT_SECRET_BEFORE_DEPLOYING")
+ALGORITHM = "HS256"
+TOKEN_HOURS = int(os.getenv("TOKEN_HOURS", "168"))
+PBKDF2_ITERATIONS = 310_000
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    username = Column(String(40), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    display_name = Column(String(80), nullable=False)
+    bio = Column(Text, default="")
+    tag = Column(String(100), default="")
+    role = Column(String(20), default="member")
+    verified = Column(Boolean, default=False)
+    avatar_url = Column(String(500), default="")
+    settings = Column(JSON, default=dict)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+class Chat(Base):
+    __tablename__ = "chats"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), nullable=False)
+    description = Column(Text, default="")
+    kind = Column(String(20), nullable=False, default="group")  # group, channel, direct
+    slug = Column(String(140), unique=True, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+class ChatMember(Base):
+    __tablename__ = "chat_members"
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    joined_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    __table_args__ = (UniqueConstraint("chat_id", "user_id", name="uq_chat_member"),)
+
+class Message(Base):
+    __tablename__ = "messages"
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+Base.metadata.create_all(bind=engine)
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return "pbkdf2_sha256${}${}${}".format(
+        PBKDF2_ITERATIONS,
+        base64.urlsafe_b64encode(salt).decode("ascii"),
+        base64.urlsafe_b64encode(digest).decode("ascii"),
+    )
+
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        scheme, iterations, salt_b64, expected_b64 = password_hash.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected = base64.urlsafe_b64decode(expected_b64.encode("ascii"))
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iterations))
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+def create_token(user: User) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {"sub": str(user.id), "iat": now, "exp": now + timedelta(hours=TOKEN_HOURS)}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+def get_user_from_token(token: str, db: Session) -> User:
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = int(payload["sub"])
+    except Exception:
+        raise HTTPException(status_code=401, detail="نشست معتبر نیست؛ دوباره وارد شوید.")
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="کاربر پیدا نشد.")
+    return user
+
+from fastapi import Header
+def get_current_user(authorization: Optional[str] = Header(default=None), db: Session = Depends(get_db)):
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="ابتدا وارد حساب شوید.")
+    return get_user_from_token(authorization.split(" ", 1)[1], db)
+
+def is_admin(user: User) -> bool:
+    return user.role in ("founder", "owner")
+
+def require_admin(user: User):
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail="این دسترسی فقط برای Radvin و مالک برنامه است.")
+    return user
+
+def user_payload(user: User) -> dict:
+    return {
+        "id": user.id, "username": user.username, "display_name": user.display_name,
+        "bio": user.bio or "", "tag": user.tag or "", "role": user.role,
+        "verified": bool(user.verified), "avatar_url": user.avatar_url or "",
+        "settings": user.settings or {}, "is_admin": is_admin(user),
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+    }
+
+def chat_payload(chat: Chat, user_id: int, db: Session) -> dict:
+    title = chat.name
+    if chat.kind == "direct":
+        other_member = db.query(ChatMember).filter(
+            ChatMember.chat_id == chat.id, ChatMember.user_id != user_id
+        ).first()
+        if other_member:
+            other = db.get(User, other_member.user_id)
+            if other:
+                title = other.display_name or other.username
+    count = db.query(ChatMember).filter(ChatMember.chat_id == chat.id).count()
+    last = db.query(Message).filter(Message.chat_id == chat.id).order_by(Message.id.desc()).first()
+    return {
+        "id": chat.id, "name": title, "original_name": chat.name,
+        "description": chat.description or "", "kind": chat.kind,
+        "members": count, "last_message": last.body[:90] if last else "",
+        "last_message_at": last.created_at.isoformat() if last and last.created_at else None,
+    }
+
+def add_member(db: Session, chat_id: int, user_id: int):
+    exists = db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user_id).first()
+    if not exists:
+        db.add(ChatMember(chat_id=chat_id, user_id=user_id))
+
+def seed_data():
+    db = SessionLocal()
+    try:
+        defaults = [
+            ("Radvin", "بنیان‌گذار ورماخ‌رسان", "founder", "بنیان‌گذار"),
+            ("Nima", "Nima", "member", "کاربر ویژه"),
+            ("sam", "sam", "owner", "مالک گپ"),
+            ("sina", "sina", "member", "Survive JC 2011"),
+            ("good man", "good man", "member", "لیان بعد از ایران"),
+            ("colonel", "colonel", "member", "ژن الفایی بد بخت"),
+            ("roham", "roham", "member", "زلیخا کیر سیاه زهی"),
+            ("kamyar", "kamyar", "member", "تام کرجی"),
+        ]
+        for username, display, role, tag in defaults:
+            user = db.query(User).filter_by(username=username).first()
+            if not user:
+                user = User(
+                    username=username, password_hash=hash_password("1234"),
+                    display_name=display, role=role, tag=tag, verified=True,
+                    bio=("سازنده و بنیان‌گذار ورماخ‌رسان 👑" if username == "Radvin" else ""),
+                    settings={"theme": "dark", "notifications": True, "privacy": "everyone"},
+                )
+                db.add(user)
+        db.commit()
+        general = db.query(Chat).filter_by(slug="public-general").first()
+        if not general:
+            general = Chat(name="اتاق چت عمومی", description="گفت‌وگوی عمومی همه کاربران", kind="group",
+                           slug="public-general", created_by=None)
+            db.add(general)
+            db.commit()
+        all_users = db.query(User).all()
+        for u in all_users:
+            add_member(db, general.id, u.id)
+        db.commit()
+        if db.query(Message).filter_by(chat_id=general.id).count() == 0:
+            founder = db.query(User).filter_by(username="Radvin").first()
+            if founder:
+                db.add(Message(chat_id=general.id, user_id=founder.id,
+                               body="به ورماخ‌رسان خوش اومدید! 🔥 اینجا اتاق چت عمومی شماست."))
+                db.commit()
+    finally:
+        db.close()
+
+seed_data()
+
+app = FastAPI(title="WORMAKH RASAN API", version="2.1.0")
+app.add_middleware(
+    CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
+    allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
+)
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+class RegisterIn(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+    password: str = Field(min_length=8, max_length=128)
+    display_name: Optional[str] = None
+
+class ProfileIn(BaseModel):
+    display_name: Optional[str] = Field(default=None, max_length=80)
+    bio: Optional[str] = Field(default=None, max_length=500)
+    settings: Optional[dict] = None
+
+class PasswordIn(BaseModel):
+    old_password: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+class RoomIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    description: str = Field(default="", max_length=500)
+    kind: str
+
+class TagIn(BaseModel):
+    tag: str = Field(max_length=100)
+
+class VerifyIn(BaseModel):
+    verified: bool
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "service": "WORMAKH RASAN", "version": "2.1.0"}
+
+@app.post("/api/auth/login")
+def login(data: LoginIn, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.username.ilike(data.username.strip())).first()
+    if not user or not verify_password(data.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="نام کاربری یا رمز عبور اشتباه است.")
+    return {"access_token": create_token(user), "token_type": "bearer", "user": user_payload(user)}
+
+@app.post("/api/auth/register", status_code=201)
+def register(data: RegisterIn, db: Session = Depends(get_db)):
+    username = data.username.strip()
+    if not username or " " in username:
+        raise HTTPException(status_code=400, detail="یوزرنیم نباید فاصله داشته باشد.")
+    if db.query(User).filter(User.username.ilike(username)).first():
+        raise HTTPException(status_code=409, detail="این یوزرنیم قبلاً ثبت شده است.")
+    user = User(username=username, display_name=(data.display_name or username).strip(),
+                password_hash=hash_password(data.password), role="member", verified=False,
+                tag="کاربر جدید", settings={"theme": "dark", "notifications": True, "privacy": "everyone"})
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    general = db.query(Chat).filter_by(slug="public-general").first()
+    if general:
+        add_member(db, general.id, user.id)
+        db.commit()
+    return {"access_token": create_token(user), "token_type": "bearer", "user": user_payload(user)}
+
+@app.get("/api/me")
+def me(user: User = Depends(get_current_user)):
+    return user_payload(user)
+
+@app.patch("/api/profile")
+def update_profile(data: ProfileIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if data.display_name is not None:
+        user.display_name = data.display_name.strip() or user.username
+    if data.bio is not None:
+        user.bio = data.bio.strip()
+    if data.settings is not None:
+        allowed = {"theme", "notifications", "privacy", "enter_to_send"}
+        old = user.settings or {}
+        old.update({k: v for k, v in data.settings.items() if k in allowed})
+        user.settings = old
+    db.commit()
+    db.refresh(user)
+    return user_payload(user)
+
+@app.post("/api/profile/avatar")
+async def upload_avatar(file: UploadFile = File(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(status_code=400, detail="فقط PNG، JPG و WEBP مجاز هستند.")
+    raw = await file.read()
+    if len(raw) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="حجم تصویر باید کمتر از ۵ مگابایت باشد.")
+    signatures = {".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff", ".webp": b"RIFF"}
+    if not raw.startswith(signatures[ext]):
+        raise HTTPException(status_code=400, detail="محتوای فایل با پسوند آن مطابقت ندارد.")
+    name = f"user_{user.id}_{uuid.uuid4().hex}{ext}"
+    (UPLOAD_DIR / name).write_bytes(raw)
+    user.avatar_url = f"/uploads/{name}"
+    db.commit()
+    return user_payload(user)
+
+@app.post("/api/auth/change-password")
+def change_password(data: PasswordIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not verify_password(data.old_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="رمز فعلی درست نیست.")
+    user.password_hash = hash_password(data.new_password)
+    db.commit()
+    return {"ok": True}
+
+@app.get("/api/users")
+def list_users(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    users = db.query(User).order_by(User.id.asc()).all()
+    return [user_payload(u) for u in users]
+
+@app.get("/api/chats")
+def list_chats(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    memberships = db.query(ChatMember).filter_by(user_id=user.id).all()
+    ids = [m.chat_id for m in memberships]
+    chats = db.query(Chat).filter(Chat.id.in_(ids)).order_by(Chat.id.asc()).all() if ids else []
+    return [chat_payload(c, user.id, db) for c in chats]
+
+@app.post("/api/dm/{username}")
+def open_dm(username: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    other = db.query(User).filter(User.username.ilike(username)).first()
+    if not other:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد.")
+    if other.id == user.id:
+        raise HTTPException(status_code=400, detail="نمی‌توانید با خودتان گفت‌وگو بسازید.")
+    ids = sorted([user.id, other.id])
+    slug = f"dm-{ids[0]}-{ids[1]}"
+    chat = db.query(Chat).filter_by(slug=slug).first()
+    if not chat:
+        chat = Chat(name=f"گفت‌وگو", description="گفت‌وگوی خصوصی", kind="direct",
+                    slug=slug, created_by=user.id)
+        db.add(chat)
+        db.commit()
+        db.refresh(chat)
+        add_member(db, chat.id, user.id)
+        add_member(db, chat.id, other.id)
+        db.commit()
+    return chat_payload(chat, user.id, db)
+
+@app.post("/api/chats")
+def create_chat(data: RoomIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_admin(user)
+    kind = data.kind.strip().lower()
+    if kind not in ("group", "channel"):
+        raise HTTPException(status_code=400, detail="نوع اتاق باید گروه یا کانال باشد.")
+    slug = f"{kind}-{uuid.uuid4().hex[:12]}"
+    chat = Chat(name=data.name.strip(), description=data.description.strip(), kind=kind,
+                slug=slug, created_by=user.id)
+    db.add(chat)
+    db.commit()
+    db.refresh(chat)
+    for member in db.query(User).all():
+        add_member(db, chat.id, member.id)
+    db.commit()
+    return chat_payload(chat, user.id, db)
+
+@app.post("/api/chats/{chat_id}/join")
+def join_chat(chat_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    chat = db.get(Chat, chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail="اتاق پیدا نشد.")
+    add_member(db, chat.id, user.id)
+    db.commit()
+    return {"ok": True}
+
+@app.get("/api/chats/{chat_id}/messages")
+def get_messages(chat_id: int, before_id: Optional[int] = None, limit: int = 60,
+                 user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    chat = db.get(Chat, chat_id)
+    if not chat or not db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user.id).first():
+        raise HTTPException(status_code=404, detail="به این گفت‌وگو دسترسی ندارید.")
+    q = db.query(Message).filter(Message.chat_id == chat_id)
+    if before_id:
+        q = q.filter(Message.id < before_id)
+    msgs = q.order_by(Message.id.desc()).limit(max(1, min(limit, 100))).all()
+    result = []
+    for m in reversed(msgs):
+        sender = db.get(User, m.user_id)
+        result.append({"id": m.id, "chat_id": m.chat_id, "body": m.body,
+                       "created_at": m.created_at.isoformat() if m.created_at else None,
+                       "sender": user_payload(sender) if sender else None})
+    return result
+
+@app.get("/api/admin/users")
+def admin_users(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_admin(user)
+    return [user_payload(u) for u in db.query(User).order_by(User.id.asc()).all()]
+
+@app.patch("/api/admin/users/{user_id}/verify")
+def set_verified(user_id: int, data: VerifyIn, actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_admin(actor)
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد.")
+    target.verified = data.verified
+    db.commit()
+    return user_payload(target)
+
+@app.patch("/api/admin/users/{user_id}/tag")
+def set_tag(user_id: int, data: TagIn, actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_admin(actor)
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد.")
+    target.tag = data.tag.strip()
+    db.commit()
+    return user_payload(target)
+
+# In-memory realtime fan-out: suitable for one backend process. Redis pub/sub is needed for multi-worker scale.
+chat_sockets: dict[int, set[WebSocket]] = {}
+voice_sockets: dict[int, dict[WebSocket, dict]] = {}
+presence_sockets: dict[int, set[WebSocket]] = {}
+pending_calls: dict[str, dict] = {}
+call_media_sockets: dict[str, dict[int, WebSocket]] = {}
+
+async def send_user_event(user_id: int, payload: dict):
+    dead = []
+    for ws in list(presence_sockets.get(user_id, set())):
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        presence_sockets.get(user_id, set()).discard(ws)
+
+async def broadcast_chat(chat_id: int, payload: dict):
+    dead = []
+    for ws in list(chat_sockets.get(chat_id, set())):
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        chat_sockets.get(chat_id, set()).discard(ws)
+
+@app.websocket("/ws/chat/{chat_id}")
+async def chat_ws(websocket: WebSocket, chat_id: int, token: str):
+    db = SessionLocal()
+    try:
+        try:
+            user = get_user_from_token(token, db)
+            chat = db.get(Chat, chat_id)
+            member = db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user.id).first()
+            if not chat or not member:
+                await websocket.close(code=1008)
+                return
+        except Exception:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        chat_sockets.setdefault(chat_id, set()).add(websocket)
+        await websocket.send_json({"type": "connected", "chat_id": chat_id})
+        while True:
+            data = await websocket.receive_json()
+            body = str(data.get("body", "")).strip()
+            if not body:
+                continue
+            if chat.kind == "channel" and not is_admin(user):
+                await websocket.send_json({"type": "error", "message": "ارسال پیام در کانال فقط برای مدیران مجاز است."})
+                continue
+            if len(body) > 4000:
+                await websocket.send_json({"type": "error", "message": "پیام بیش از حد طولانی است."})
+                continue
+            msg = Message(chat_id=chat_id, user_id=user.id, body=body)
+            db.add(msg)
+            db.commit()
+            db.refresh(msg)
+            payload = {"type": "message", "message": {
+                "id": msg.id, "chat_id": chat_id, "body": msg.body,
+                "created_at": msg.created_at.isoformat() if msg.created_at else None,
+                "sender": user_payload(user)
+            }}
+            await broadcast_chat(chat_id, payload)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        chat_sockets.get(chat_id, set()).discard(websocket)
+        db.close()
+
+@app.websocket("/ws/voice/{room_id}")
+async def voice_ws(websocket: WebSocket, room_id: int, token: str):
+    db = SessionLocal()
+    user = None
+    try:
+        try:
+            user = get_user_from_token(token, db)
+            member = db.query(ChatMember).filter_by(chat_id=room_id, user_id=user.id).first()
+            if not member:
+                await websocket.close(code=1008)
+                return
+        except Exception:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        room = voice_sockets.setdefault(room_id, {})
+        peers = [{"id": info["id"], "username": info["username"]} for ws, info in room.items()]
+        room[websocket] = {"id": user.id, "username": user.username}
+        await websocket.send_json({"type": "peers", "peers": peers})
+        for ws in list(room.keys()):
+            if ws is not websocket:
+                try:
+                    await ws.send_json({"type": "peer_joined", "peer": {"id": user.id, "username": user.username}})
+                except Exception:
+                    pass
+        while True:
+            data = await websocket.receive_json()
+            target_id = data.get("target")
+            if data.get("type") == "signal" and target_id:
+                outgoing = {"type": "signal", "from": user.id, "signal": data.get("signal")}
+                for ws, info in list(room.items()):
+                    if info["id"] == target_id:
+                        await ws.send_json(outgoing)
+                        break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        room = voice_sockets.get(room_id, {})
+        room.pop(websocket, None)
+        if user:
+            for ws in list(room.keys()):
+                try:
+                    await ws.send_json({"type": "peer_left", "peer_id": user.id})
+                except Exception:
+                    pass
+        if not room:
+            voice_sockets.pop(room_id, None)
+        db.close()
+
+
+@app.websocket("/ws/presence")
+async def presence_ws(websocket: WebSocket, token: str):
+    db = SessionLocal()
+    user = None
+    try:
+        try:
+            user = get_user_from_token(token, db)
+        except Exception:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        presence_sockets.setdefault(user.id, set()).add(websocket)
+        await websocket.send_json({"type": "presence_ready", "user_id": user.id})
+        while True:
+            data = await websocket.receive_json()
+            event = data.get("type")
+            if event == "call_request":
+                try:
+                    target_id = int(data.get("target_user_id"))
+                except (TypeError, ValueError):
+                    await websocket.send_json({"type": "call_error", "message": "کاربر مقصد معتبر نیست."})
+                    continue
+                if target_id == user.id or not db.get(User, target_id):
+                    await websocket.send_json({"type": "call_error", "message": "کاربر مقصد پیدا نشد."})
+                    continue
+                if not presence_sockets.get(target_id):
+                    await websocket.send_json({"type": "call_error", "message": "این کاربر اکنون آنلاین نیست."})
+                    continue
+                target_busy = any(
+                    c.get("status") in ("ringing", "active") and target_id in (c.get("caller_id"), c.get("callee_id"))
+                    for c in pending_calls.values()
+                )
+                caller_busy = any(
+                    c.get("status") in ("ringing", "active") and user.id in (c.get("caller_id"), c.get("callee_id"))
+                    for c in pending_calls.values()
+                )
+                if target_busy or caller_busy:
+                    await websocket.send_json({"type": "call_error", "message": "یکی از کاربران در حال مکالمه یا دریافت تماس است."})
+                    continue
+                call_id = uuid.uuid4().hex
+                pending_calls[call_id] = {"caller_id": user.id, "callee_id": target_id, "status": "ringing"}
+                target = db.get(User, target_id)
+                await send_user_event(target_id, {
+                    "type": "incoming_call", "call_id": call_id,
+                    "caller": user_payload(user),
+                })
+                await websocket.send_json({"type": "call_ringing", "call_id": call_id,
+                                           "callee": user_payload(target)})
+            elif event == "call_response":
+                call_id = str(data.get("call_id", ""))
+                call = pending_calls.get(call_id)
+                if not call or call.get("callee_id") != user.id or call.get("status") != "ringing":
+                    await websocket.send_json({"type": "call_error", "message": "این درخواست تماس دیگر معتبر نیست."})
+                    continue
+                accepted = bool(data.get("accepted"))
+                caller_id = call["caller_id"]
+                if accepted:
+                    call["status"] = "active"
+                    await send_user_event(caller_id, {"type": "call_accepted", "call_id": call_id,
+                                                       "peer": user_payload(user), "role": "caller"})
+                    await websocket.send_json({"type": "call_accepted", "call_id": call_id,
+                                               "peer": user_payload(db.get(User, caller_id)), "role": "callee"})
+                else:
+                    await send_user_event(caller_id, {"type": "call_declined", "call_id": call_id,
+                                                       "peer": user_payload(user)})
+                    await websocket.send_json({"type": "call_declined", "call_id": call_id})
+                    pending_calls.pop(call_id, None)
+            elif event in ("call_cancel", "call_end"):
+                call_id = str(data.get("call_id", ""))
+                call = pending_calls.get(call_id)
+                if not call or user.id not in (call.get("caller_id"), call.get("callee_id")):
+                    continue
+                other_id = call["callee_id"] if user.id == call["caller_id"] else call["caller_id"]
+                other_event = "call_cancelled" if event == "call_cancel" else "call_ended"
+                await send_user_event(other_id, {"type": other_event, "call_id": call_id,
+                                                  "by": user_payload(user)})
+                pending_calls.pop(call_id, None)
+                sockets = call_media_sockets.pop(call_id, {})
+                for peer_ws in list(sockets.values()):
+                    try:
+                        await peer_ws.close(code=1000)
+                    except Exception:
+                        pass
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if user:
+            presence_sockets.get(user.id, set()).discard(websocket)
+            if not presence_sockets.get(user.id):
+                presence_sockets.pop(user.id, None)
+                # End pending/active calls if this user has no remaining signed-in tabs.
+                for call_id, call in list(pending_calls.items()):
+                    if user.id in (call.get("caller_id"), call.get("callee_id")):
+                        other_id = call["callee_id"] if user.id == call["caller_id"] else call["caller_id"]
+                        await send_user_event(other_id, {"type": "call_ended", "call_id": call_id,
+                                                          "reason": "کاربر از برنامه خارج شد."})
+                        pending_calls.pop(call_id, None)
+                        sockets = call_media_sockets.pop(call_id, {})
+                        for peer_ws in list(sockets.values()):
+                            try:
+                                await peer_ws.close(code=1000)
+                            except Exception:
+                                pass
+        db.close()
+
+
+@app.websocket("/ws/call-media/{call_id}")
+async def call_media_ws(websocket: WebSocket, call_id: str, token: str):
+    db = SessionLocal()
+    user = None
+    try:
+        try:
+            user = get_user_from_token(token, db)
+            call = pending_calls.get(call_id)
+            if not call or call.get("status") != "active" or user.id not in (call.get("caller_id"), call.get("callee_id")):
+                await websocket.close(code=1008)
+                return
+        except Exception:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        room = call_media_sockets.setdefault(call_id, {})
+        room[user.id] = websocket
+        if len(room) == 2:
+            for peer_ws in list(room.values()):
+                await peer_ws.send_json({"type": "peer_ready"})
+        while True:
+            data = await websocket.receive_json()
+            if data.get("type") != "signal":
+                continue
+            current = pending_calls.get(call_id)
+            if not current or current.get("status") != "active":
+                continue
+            other_id = current["callee_id"] if user.id == current["caller_id"] else current["caller_id"]
+            other_ws = call_media_sockets.get(call_id, {}).get(other_id)
+            if other_ws:
+                await other_ws.send_json({"type": "signal", "from": user.id, "signal": data.get("signal")})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        room = call_media_sockets.get(call_id, {})
+        if user:
+            room.pop(user.id, None)
+        if room:
+            for peer_ws in list(room.values()):
+                try:
+                    await peer_ws.send_json({"type": "peer_left"})
+                except Exception:
+                    pass
+        else:
+            call_media_sockets.pop(call_id, None)
+        db.close()
+
+@app.get("/")
+def index():
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+@app.get("/{asset_path:path}")
+def frontend_assets(asset_path: str):
+    candidate = (FRONTEND_DIR / asset_path).resolve()
+    if candidate.is_file() and FRONTEND_DIR.resolve() in candidate.parents:
+        return FileResponse(candidate)
+    raise HTTPException(status_code=404, detail="Not found")

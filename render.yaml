@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: wormakh-rasan
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: wormakh-postgres
+          property: connectionString
+      - key: TOKEN_HOURS
+        value: "168"
+      - key: UPLOAD_DIR
+        value: /var/data/uploads
+      - key: PYTHONUNBUFFERED
+        value: "1"
+
+databases:
+  - name: wormakh-postgres
+    plan: free
+    region: frankfurt
+    databaseName: wormakh
+    user: wormakh

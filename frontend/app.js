@@ -1,0 +1,392 @@
+const $ = (id) => document.getElementById(id);
+const API_BASE = (window.WORMAKH_API_BASE || "").replace(/\/$/, "");
+function wsBase(){const u=new URL(API_BASE || window.location.origin);return `${u.protocol === "https:" ? "wss" : "ws"}://${u.host}`}
+let token = localStorage.getItem("wormakh_token") || "";
+let me = null, chats = [], users = [], activeChat = null, chatSocket = null, selectedUser = null;
+let voiceSocket = null, localStream = null, peers = new Map(), voiceRoomId = null;
+let presenceSocket = null, presenceReadyPromise = null;
+let currentCall = null, callMediaSocket = null, callLocalStream = null, callPeerConnection = null;
+let pendingIceCandidates = [], callTimeout = null;
+
+function toast(message){const el=$("toast");el.textContent=message;el.style.display="block";clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.style.display="none",2800)}
+async function api(path, options={}) {
+  const headers = options.headers || {};
+  if(token) headers.Authorization = `Bearer ${token}`;
+  if(options.body && !(options.body instanceof FormData)) headers["Content-Type"]="application/json";
+  const res=await fetch(`${API_BASE}${path}`,{...options,headers});
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok) throw new Error(data.detail || "خطا در ارتباط با سرور");
+  return data;
+}
+function initials(name){return (name||"W").trim().slice(0,1).toUpperCase()}
+function avatarHtml(user,cls="avatar"){if(user?.avatar_url)return `<div class="${cls}"><img src="${user.avatar_url}" alt=""></div>`;return `<div class="${cls}">${escapeHtml(initials(user?.display_name||user?.username))}</div>`}
+function escapeHtml(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function verified(user){return user?.verified?'<span class="verified-badge" title="حساب تأییدشده" aria-label="حساب تأییدشده"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="currentColor"/><path d="m6.8 12.2 3.2 3.1 7.3-7.1" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>':""}
+function isAdmin(){return !!me?.is_admin}
+
+async function startApp(){
+  try{
+    me=await api("/api/me");
+    $("auth").classList.add("hidden");$("app").classList.remove("hidden");
+    $("adminNav").classList.toggle("hidden",!isAdmin());
+    await refreshData();
+    connectPresence().catch(()=>toast("اتصال اعلان و تماس برقرار نشد."));
+    const general=chats.find(c=>c.kind==="group"&&c.original_name==="اتاق چت عمومی")||chats[0];
+    if(general) await selectChat(general.id);
+    renderSelf();
+  }catch(e){token="";localStorage.removeItem("wormakh_token");$("auth").classList.remove("hidden");$("app").classList.add("hidden")}
+}
+async function refreshData(){
+  [chats,users]=await Promise.all([api("/api/chats"),api("/api/users")]);
+  renderChats();renderUsers();
+}
+function renderChats(){
+  const target=$("chatItems");target.innerHTML="";
+  chats.forEach(chat=>{
+    const row=document.createElement("button");row.className="chat-row"+(activeChat?.id===chat.id?" selected":"");
+    const symbol=chat.kind==="channel"?"◈":chat.kind==="direct"?"◉":"♧";
+    row.innerHTML=`<div class="avatar">${symbol}</div><div class="row-main"><b>${escapeHtml(chat.name)}</b><small>${escapeHtml(chat.last_message||chat.description||"هنوز پیامی نیست")}</small></div>`;
+    row.onclick=()=>selectChat(chat.id);target.appendChild(row);
+  });
+}
+function renderUsers(){
+  const target=$("userItems");target.innerHTML="";
+  users.filter(u=>u.id!==me?.id).forEach(user=>{
+    const row=document.createElement("div");row.className="user-row";row.tabIndex=0;row.setAttribute("role","button");
+    row.innerHTML=`${avatarHtml(user)}<div class="row-main"><b>${escapeHtml(user.display_name)} ${verified(user)}</b><small>${escapeHtml(user.tag||"کاربر ورماخ‌رسان")}</small></div><button class="call-user-btn" title="تماس صوتی با ${escapeHtml(user.display_name)}" aria-label="تماس صوتی">☎</button>`;
+    row.onclick=()=>openDm(user.username);
+    row.onkeydown=e=>{if(e.key==="Enter")openDm(user.username)};
+    row.querySelector(".call-user-btn").onclick=e=>{e.stopPropagation();startDirectCall(user)};
+    target.appendChild(row);
+  });
+}
+function renderSelf(){
+  $("detailAvatar").innerHTML=me.avatar_url?`<img src="${me.avatar_url}">`:escapeHtml(initials(me.display_name));
+  $("detailName").innerHTML=`${escapeHtml(me.display_name)} ${verified(me)}`;
+  $("detailTag").textContent=me.tag||"کاربر ورماخ‌رسان";
+  $("detailBio").textContent=me.bio||"هنوز بیوگرافی ثبت نشده است.";
+}
+async function selectChat(id){
+  const chat=chats.find(c=>c.id===id)||await api("/api/chats").then(a=>a.find(c=>c.id===id));
+  if(!chat)return;
+  activeChat=chat;selectedUser=null;
+  const other=chat.kind==="direct"?users.find(u=>u.display_name===chat.name||u.username===chat.name):null;
+  $("chatTitle").innerHTML=chat.kind==="direct"&&other?`${escapeHtml(chat.name)} ${verified(other)}`:escapeHtml(chat.name);
+  $("chatSubtitle").textContent=chat.original_name==="اتاق چت عمومی"?`${chat.members} عضو · اتاق ویس‌کال همیشه در دسترس`: `${chat.members} عضو · ${chat.kind==="channel"?"کانال":chat.kind==="direct"?"گفت‌وگوی خصوصی":"گروه"}`;
+  $("chatAvatar").textContent=chat.kind==="channel"?"◈":chat.kind==="direct"?"◉":"♧";
+  $("founderNotice").classList.toggle("hidden",!(other?.username==="Radvin"));
+  $("messageList").innerHTML="";
+  const msgs=await api(`/api/chats/${id}/messages`);
+  msgs.forEach(addMessage);
+  $("messageList").scrollTop=$("messageList").scrollHeight;
+  renderChats();connectChatSocket(id);
+}
+function addMessage(msg){
+  const sender=msg.sender||{};const mine=sender.id===me?.id;
+  const node=document.createElement("div");node.className="message"+(mine?" mine":"");
+  const time=msg.created_at?new Date(msg.created_at).toLocaleTimeString("fa-IR",{hour:"2-digit",minute:"2-digit"}):"";
+  node.innerHTML=`<div class="sender">${escapeHtml(sender.display_name||sender.username||"کاربر")} ${verified(sender)}</div><div class="message-body">${escapeHtml(msg.body)}</div><div class="time">${time}</div>`;
+  $("messageList").appendChild(node);$("messageList").scrollTop=$("messageList").scrollHeight;
+}
+function connectChatSocket(id){
+  if(chatSocket){chatSocket.onclose=null;chatSocket.close()}
+  chatSocket=new WebSocket(`${wsBase()}/ws/chat/${id}?token=${encodeURIComponent(token)}`);
+  chatSocket.onmessage=e=>{const data=JSON.parse(e.data);if(data.type==="message")addMessage(data.message);if(data.type==="error")toast(data.message)};
+  chatSocket.onclose=()=>{};
+  chatSocket.onerror=()=>toast("اتصال زنده قطع شد؛ صفحه را تازه‌سازی کنید.");
+}
+async function openDm(username){
+  try{const c=await api(`/api/dm/${encodeURIComponent(username)}`,{method:"POST"});await refreshData();await selectChat(c.id)}
+  catch(e){toast(e.message)}
+}
+$("composer").addEventListener("submit",e=>{
+  e.preventDefault();const body=$("messageInput").value.trim();if(!body)return;
+  if(!chatSocket||chatSocket.readyState!==WebSocket.OPEN){toast("اتصال چت برقرار نیست.");return}
+  chatSocket.send(JSON.stringify({body}));$("messageInput").value="";
+});
+$("loginTab").onclick=()=>switchAuth(false);$("registerTab").onclick=()=>switchAuth(true);
+function switchAuth(register){
+  $("loginTab").classList.toggle("active",!register);$("registerTab").classList.toggle("active",register);
+  $("loginForm").classList.toggle("hidden",register);$("registerForm").classList.toggle("hidden",!register);
+}
+$("loginForm").onsubmit=async e=>{
+  e.preventDefault();try{const data=await api("/api/auth/login",{method:"POST",body:JSON.stringify({username:$("loginUser").value,password:$("loginPass").value})});token=data.access_token;localStorage.setItem("wormakh_token",token);await startApp()}
+  catch(err){toast(err.message)}
+};
+$("registerForm").onsubmit=async e=>{
+  e.preventDefault();try{const data=await api("/api/auth/register",{method:"POST",body:JSON.stringify({username:$("regUser").value,display_name:$("regDisplay").value,password:$("regPass").value})});token=data.access_token;localStorage.setItem("wormakh_token",token);await startApp()}
+  catch(err){toast(err.message)}
+};
+$("logoutBtn").onclick=()=>{localStorage.removeItem("wormakh_token");token="";if(chatSocket)chatSocket.close();if(voiceSocket)leaveVoice();location.reload()};
+document.querySelectorAll("[data-view]").forEach(b=>b.addEventListener("click",()=>showView(b.dataset.view)));
+$("openProfileBtn").onclick=()=>showView("profile");
+$("chatInfoBtn").onclick=()=>{if(activeChat)toast(`${activeChat.name} · ${activeChat.members} عضو`)};
+$("privacyBtn").onclick=()=>showView("settings");
+$("newDmBtn").onclick=()=>openModal(`<h2>گفت‌وگوی جدید</h2><label>نام کاربری</label><input id="dmName" placeholder="مثلاً Nima"><button class="primary wide" id="dmGo">شروع گفت‌وگو</button>`,()=>{$("dmGo").onclick=()=>{const v=$("dmName").value.trim();if(v){closeModal();openDm(v)}}});
+$("searchBox").oninput=()=>{
+  const q=$("searchBox").value.toLowerCase();
+  [...$("chatItems").children].forEach(el=>el.style.display=el.textContent.toLowerCase().includes(q)?"flex":"none");
+  [...$("userItems").children].forEach(el=>el.style.display=el.textContent.toLowerCase().includes(q)?"flex":"none");
+};
+$("emojiBtn").onclick=()=>{$("messageInput").value+=" 😊";$("messageInput").focus()};
+$("attachBtn").onclick=()=>toast("پیوست فایل در نسخه بعدی اضافه می‌شود.");
+
+function showView(view){
+  document.querySelectorAll(".nav-item").forEach(b=>b.classList.toggle("active",b.dataset.view===view));
+  if(view==="chats"){if(activeChat)selectChat(activeChat.id);return}
+  if(view==="groups"||view==="channels"){
+    const kind=view==="groups"?"group":"channel";const subset=chats.filter(c=>c.kind===kind);
+    openModal(`<h2>${view==="groups"?"گروه‌ها":"کانال‌ها"}</h2><div>${subset.map(c=>`<button class="chat-row" data-id="${c.id}">${escapeHtml(c.name)} · ${c.members} عضو</button>`).join("")||"موردی وجود ندارد."}</div>${isAdmin()?`<button class="primary wide" id="createRoom">＋ ساخت ${view==="groups"?"گروه":"کانال"}</button>`:""}`,()=>{
+      document.querySelectorAll("[data-id]").forEach(b=>b.onclick=()=>{const id=Number(b.dataset.id);closeModal();selectChat(id)});
+      if($("createRoom"))$("createRoom").onclick=()=>roomModal(kind);
+    });return;
+  }
+  if(view==="profile"){profileModal();return}
+  if(view==="settings"){settingsModal();return}
+  if(view==="admin"){adminModal();return}
+}
+function openModal(html,ready){$("modalContent").innerHTML=html;$("modalBackdrop").classList.remove("hidden");if(ready)ready()}
+function closeModal(){$("modalBackdrop").classList.add("hidden")}
+$("closeModal").onclick=closeModal;$("modalBackdrop").onclick=e=>{if(e.target===$("modalBackdrop"))closeModal()};
+function profileModal(){
+  openModal(`<h2>ویرایش پروفایل</h2><label>نام نمایشی</label><input id="pName" maxlength="80" value="${escapeHtml(me.display_name)}"><label>بیوگرافی</label><textarea id="pBio" maxlength="500">${escapeHtml(me.bio||"")}</textarea><label>عکس پروفایل</label><input id="pAvatar" type="file" accept="image/png,image/jpeg,image/webp"><button class="primary wide" id="saveProfile">ذخیره تغییرات</button>`,()=>{
+    $("saveProfile").onclick=async()=>{
+      try{
+        const file=$("pAvatar").files[0];
+        if(file){const fd=new FormData();fd.append("file",file);me=await api("/api/profile/avatar",{method:"POST",body:fd})}
+        me=await api("/api/profile",{method:"PATCH",body:JSON.stringify({display_name:$("pName").value,bio:$("pBio").value})});
+        renderSelf();closeModal();toast("پروفایل ذخیره شد.");
+      }catch(e){toast(e.message)}
+    };
+  });
+}
+function settingsModal(){
+  const s=me.settings||{};
+  openModal(`<h2>تنظیمات</h2><label>پوسته برنامه</label><select id="theme"><option value="dark">تاریک</option><option value="light">روشن (آزمایشی)</option></select><label>حریم خصوصی</label><select id="privacy"><option value="everyone">همه کاربران</option><option value="contacts">فقط مخاطبان</option><option value="nobody">هیچ‌کس</option></select><label><input id="notify" type="checkbox" style="width:auto"> دریافت اعلان‌ها</label><button class="primary wide" id="saveSettings">ذخیره تنظیمات</button><hr style="border-color:#173653;margin:20px 0"><h2>تغییر رمز عبور</h2><label>رمز فعلی</label><input type="password" id="oldPass"><label>رمز جدید (حداقل ۸ کاراکتر)</label><input type="password" id="newPass"><button class="primary wide" id="changePass">تغییر رمز</button>`,()=>{
+    $("theme").value=s.theme||"dark";$("privacy").value=s.privacy||"everyone";$("notify").checked=s.notifications!==false;
+    $("saveSettings").onclick=async()=>{try{me=await api("/api/profile",{method:"PATCH",body:JSON.stringify({settings:{theme:$("theme").value,privacy:$("privacy").value,notifications:$("notify").checked}})});closeModal();toast("تنظیمات ذخیره شد.")}catch(e){toast(e.message)}};
+    $("changePass").onclick=async()=>{try{await api("/api/auth/change-password",{method:"POST",body:JSON.stringify({old_password:$("oldPass").value,new_password:$("newPass").value})});toast("رمز عبور تغییر کرد.")}catch(e){toast(e.message)}};
+  });
+}
+function roomModal(kind){
+  openModal(`<h2>ساخت ${kind==="group"?"گروه جدید":"کانال جدید"}</h2><label>نام</label><input id="roomName" maxlength="100"><label>توضیحات</label><textarea id="roomDesc" maxlength="500"></textarea><button class="primary wide" id="roomCreate">ساخت</button>`,()=>{
+    $("roomCreate").onclick=async()=>{try{const c=await api("/api/chats",{method:"POST",body:JSON.stringify({name:$("roomName").value,description:$("roomDesc").value,kind})});closeModal();await refreshData();await selectChat(c.id);toast("ساخته شد.")}catch(e){toast(e.message)}};
+  });
+}
+async function adminModal(){
+  try{
+    const list=await api("/api/admin/users");
+    openModal(`<h2>پنل مدیریت ورماخ‌رسان</h2><p class="tagline">مدیریت تیک آبی و تگ کاربران · فقط Radvin و sam</p><div id="adminList">${list.map(u=>`<div class="admin-user"><span><b>${escapeHtml(u.username)} ${verified(u)}</b><br>${escapeHtml(u.tag||"بدون تگ")}</span><button data-verify="${u.id}" data-state="${u.verified}">${u.verified?"لغو تیک":"تیک آبی"}</button><button data-tag="${u.id}">تغییر تگ</button></div>`).join("")}</div><button class="primary wide" id="adminCreateGroup">＋ ساخت گروه</button><button class="primary wide" id="adminCreateChannel" style="margin-top:8px">＋ ساخت کانال</button>`,()=>{
+      document.querySelectorAll("[data-verify]").forEach(b=>b.onclick=async()=>{try{await api(`/api/admin/users/${b.dataset.verify}/verify`,{method:"PATCH",body:JSON.stringify({verified:b.dataset.state!=="true"})});await refreshData();toast("وضعیت تیک تغییر کرد.");adminModal()}catch(e){toast(e.message)}});
+      document.querySelectorAll("[data-tag]").forEach(b=>b.onclick=()=>{const id=b.dataset.tag;openModal(`<h2>تغییر تگ کاربر</h2><label>تگ جدید</label><input id="newTag" maxlength="100"><button class="primary wide" id="saveTag">ذخیره</button>`,()=>{$("saveTag").onclick=async()=>{try{await api(`/api/admin/users/${id}/tag`,{method:"PATCH",body:JSON.stringify({tag:$("newTag").value})});await refreshData();toast("تگ ذخیره شد.");adminModal()}catch(e){toast(e.message)}}})});
+      $("adminCreateGroup").onclick=()=>roomModal("group");$("adminCreateChannel").onclick=()=>roomModal("channel");
+    });
+  }catch(e){toast(e.message)}
+}
+
+async function joinVoice(roomId){
+  if(voiceSocket){toast("از تماس فعلی خارج شوید.");return}
+  try{
+    localStream=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
+    voiceRoomId=roomId;
+    voiceSocket=new WebSocket(`${wsBase()}/ws/voice/${roomId}?token=${encodeURIComponent(token)}`);
+    $("voiceDock").classList.remove("hidden");$("voiceStatus").textContent="در حال اتصال به اتاق...";
+    voiceSocket.onopen=()=>$("voiceStatus").textContent="متصل؛ میکروفون فعال";
+    voiceSocket.onmessage=async e=>{
+      const data=JSON.parse(e.data);
+      if(data.type==="peers"){for(const p of data.peers){const pc=makePeer(p.id);const offer=await pc.createOffer();await pc.setLocalDescription(offer);sendSignal(p.id,{description:pc.localDescription})}}
+      if(data.type==="signal"){
+        const from=data.from, sig=data.signal;let pc=peers.get(from)||makePeer(from);
+        if(sig.description){
+          await pc.setRemoteDescription(new RTCSessionDescription(sig.description));
+          if(sig.description.type==="offer"){const answer=await pc.createAnswer();await pc.setLocalDescription(answer);sendSignal(from,{description:pc.localDescription})}
+        }else if(sig.candidate){try{await pc.addIceCandidate(new RTCIceCandidate(sig.candidate))}catch(err){console.warn(err)}}
+      }
+      if(data.type==="peer_left"){closePeer(data.peer_id)}
+      if(data.type==="peer_joined")toast(`${data.peer.username} وارد اتاق ویس‌کال شد.`);
+    };
+    voiceSocket.onclose=()=>{if(voiceSocket){voiceSocket=null} $("voiceStatus").textContent="اتصال بسته شد";};
+    voiceSocket.onerror=()=>toast("خطا در اتصال ویس‌کال.");
+    $("voiceCallBtn").classList.add("active");
+    $("voiceNav").classList.add("in-call");
+    $("voiceNav").querySelector("span").textContent="خروج از اتاق ویس‌کال";
+  }catch(e){toast("برای ویس‌کال باید اجازه میکروفون بدهید: "+e.message);leaveVoice()}
+}
+function makePeer(id){
+  if(peers.has(id))return peers.get(id);
+  const pc=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+  localStream?.getTracks().forEach(t=>pc.addTrack(t,localStream));
+  pc.onicecandidate=e=>{if(e.candidate)sendSignal(id,{candidate:e.candidate})};
+  pc.ontrack=e=>{let audio=document.getElementById("audio-"+id);if(!audio){audio=document.createElement("audio");audio.id="audio-"+id;audio.autoplay=true;document.body.appendChild(audio)}audio.srcObject=e.streams[0]};
+  peers.set(id,pc);return pc;
+}
+function sendSignal(target,signal){if(voiceSocket?.readyState===WebSocket.OPEN)voiceSocket.send(JSON.stringify({type:"signal",target,signal}))}
+function closePeer(id){const pc=peers.get(id);if(pc)pc.close();peers.delete(id);document.getElementById("audio-"+id)?.remove()}
+function leaveVoice(){
+  if(voiceSocket){voiceSocket.close();voiceSocket=null}
+  peers.forEach((pc,id)=>closePeer(id));localStream?.getTracks().forEach(t=>t.stop());localStream=null;voiceRoomId=null;
+  $("voiceDock").classList.add("hidden");$("voiceCallBtn").classList.remove("active");
+  $("voiceNav").classList.remove("in-call");
+  if($("voiceNav").querySelector("span"))$("voiceNav").querySelector("span").textContent="اتاق ویس‌کال عمومی";
+}
+$("voiceCallBtn").onclick=()=>{
+  if(!activeChat){toast("ابتدا یک گفت‌وگو را انتخاب کنید.");return}
+  if(activeChat.kind==="direct"){
+    const target=users.find(u=>u.display_name===activeChat.name||u.username===activeChat.name);
+    if(target)startDirectCall(target);else toast("کاربر این گفت‌وگو پیدا نشد.");
+  }else if(activeChat.original_name==="اتاق چت عمومی")joinVoice(activeChat.id);
+  else toast("برای تماس خصوصی، از آیکون تلفن کنار نام مخاطب استفاده کنید. اتاق عمومی ویس همیشه در دسترس است.");
+};
+$("voiceNav").onclick=()=>{
+  const general=chats.find(c=>c.original_name==="اتاق چت عمومی");
+  if(!general){toast("اتاق عمومی پیدا نشد.");return}
+  selectChat(general.id).then(()=>joinVoice(general.id));
+};
+$("leaveVoiceBtn").onclick=leaveVoice;
+
+
+// Always-on presence connection carries incoming call invitations. The microphone is
+// requested only after the user explicitly accepts/starts a call.
+function connectPresence(){
+  if(presenceSocket?.readyState===WebSocket.OPEN)return Promise.resolve();
+  if(presenceSocket?.readyState===WebSocket.CONNECTING&&presenceReadyPromise)return presenceReadyPromise;
+  presenceReadyPromise=new Promise((resolve,reject)=>{
+    const ws=new WebSocket(`${wsBase()}/ws/presence?token=${encodeURIComponent(token)}`);
+    presenceSocket=ws;
+    const failTimer=setTimeout(()=>reject(new Error("مهلت اتصال تماس تمام شد.")),8000);
+    ws.onopen=()=>{clearTimeout(failTimer);resolve()};
+    ws.onerror=()=>{clearTimeout(failTimer);reject(new Error("اتصال تماس برقرار نشد."))};
+    ws.onclose=()=>{
+      if(presenceSocket===ws)presenceSocket=null;
+      if(currentCall)finishDirectCall(false,"اتصال تماس قطع شد.");
+    };
+    ws.onmessage=e=>handlePresenceEvent(JSON.parse(e.data));
+  });
+  return presenceReadyPromise;
+}
+function sendPresence(payload){
+  if(presenceSocket?.readyState===WebSocket.OPEN)presenceSocket.send(JSON.stringify(payload));
+  else toast("اتصال اعلان‌ها برقرار نیست؛ دوباره تلاش کنید.");
+}
+function handlePresenceEvent(data){
+  if(data.type==="incoming_call"){
+    if(currentCall){sendPresence({type:"call_response",call_id:data.call_id,accepted:false});return}
+    currentCall={id:data.call_id,peer:data.caller,role:"callee",status:"incoming"};
+    showIncomingCall(data.caller);
+  }
+  if(data.type==="call_ringing"){
+    if(!currentCall){sendPresence({type:"call_cancel",call_id:data.call_id});return}
+    currentCall.id=data.call_id;
+    currentCall.peer=data.callee;currentCall.status="ringing";showOutgoingCall(data.callee);
+    callTimeout=setTimeout(()=>{if(currentCall?.id===data.call_id){sendPresence({type:"call_cancel",call_id:data.call_id});finishDirectCall(false,"پاسخی دریافت نشد.")}},40000);
+  }
+  if(data.type==="call_accepted"){
+    if(!currentCall||currentCall.id!==data.call_id)return;
+    clearTimeout(callTimeout);currentCall.status="connecting";showActiveCall("در حال اتصال صوتی...");beginDirectCallMedia().catch(err=>{toast("اتصال صوتی ناموفق بود: "+err.message);finishDirectCall(true)});
+  }
+  if(data.type==="call_declined")finishDirectCall(false,"تماس توسط کاربر رد شد.");
+  if(data.type==="call_cancelled")finishDirectCall(false,"تماس لغو شد.");
+  if(data.type==="call_ended")finishDirectCall(false,data.reason||"تماس پایان یافت.");
+  if(data.type==="call_error"){
+    toast(data.message||"خطای تماس.");
+    if(currentCall?.role==="caller")finishDirectCall(false);
+  }
+}
+async function startDirectCall(user){
+  if(!user||!user.id)return;
+  if(currentCall){toast("ابتدا تماس فعلی را پایان دهید.");return}
+  try{
+    await connectPresence();
+    currentCall={peer:user,role:"caller",status:"requesting"};
+    showOutgoingCall(user,"در حال ارسال درخواست تماس...");
+    sendPresence({type:"call_request",target_user_id:user.id});
+  }catch(e){currentCall=null;toast(e.message)}
+}
+function showIncomingCall(caller){
+  openModal(`<div class="call-modal"><div class="call-ringing-icon">☎</div><h2>تماس ورودی</h2><div class="call-peer-name">${escapeHtml(caller.display_name||caller.username)} ${verified(caller)}</div><p>در حال تماس صوتی با شماست.</p><div class="call-actions"><button class="danger" id="declineCall">رد تماس</button><button class="primary" id="acceptCall">پذیرفتن تماس</button></div></div>`,()=>{
+    $("declineCall").onclick=()=>{sendPresence({type:"call_response",call_id:currentCall.id,accepted:false});finishDirectCall(false,"تماس رد شد.")};
+    $("acceptCall").onclick=()=>{currentCall.status="accepted";sendPresence({type:"call_response",call_id:currentCall.id,accepted:true});showActiveCall("در حال برقراری تماس...")};
+  });
+}
+function showOutgoingCall(user,message="در حال زنگ خوردن..."){
+  openModal(`<div class="call-modal"><div class="call-ringing-icon">☎</div><h2>تماس خروجی</h2><div class="call-peer-name">${escapeHtml(user.display_name||user.username)} ${verified(user)}</div><p id="callStateText">${escapeHtml(message)}</p><button class="danger wide" id="cancelCall">لغو تماس</button></div>`,()=>{
+    $("cancelCall").onclick=()=>{if(currentCall?.id)sendPresence({type:"call_cancel",call_id:currentCall.id});finishDirectCall(false,"تماس لغو شد.")};
+  });
+}
+function showActiveCall(message){
+  const peer=currentCall?.peer||{};
+  openModal(`<div class="call-modal"><div class="call-ringing-icon active-call-icon">☎</div><h2>تماس صوتی</h2><div class="call-peer-name">${escapeHtml(peer.display_name||peer.username||"کاربر") } ${verified(peer)}</div><p id="callStateText">${escapeHtml(message)}</p><div class="call-actions"><button class="danger" id="hangupCall">پایان تماس</button><button class="call-muted" id="muteCall">بی‌صدا کردن میکروفون</button></div></div>`,()=>{
+    $("hangupCall").onclick=()=>finishDirectCall(true,"تماس پایان یافت.");
+    $("muteCall").onclick=()=>{
+      const track=callLocalStream?.getAudioTracks()[0];if(!track)return;
+      track.enabled=!track.enabled;$("muteCall").textContent=track.enabled?"بی‌صدا کردن میکروفون":"فعال کردن میکروفون";
+    };
+  });
+}
+async function beginDirectCallMedia(){
+  callLocalStream=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
+  if(!currentCall)return;
+  const ws=new WebSocket(`${wsBase()}/ws/call-media/${currentCall.id}?token=${encodeURIComponent(token)}`);
+  callMediaSocket=ws;
+  ws.onmessage=async e=>{
+    const data=JSON.parse(e.data);
+    if(data.type==="peer_ready"&&currentCall?.role==="caller"){
+      if(!callPeerConnection)createCallPeerConnection();
+      const offer=await callPeerConnection.createOffer();
+      await callPeerConnection.setLocalDescription(offer);
+      sendCallSignal({description:callPeerConnection.localDescription});
+    }
+    if(data.type==="signal")await handleCallSignal(data.signal);
+    if(data.type==="peer_left")finishDirectCall(true,"طرف مقابل از تماس خارج شد.");
+  };
+  ws.onopen=()=>{};
+  ws.onerror=()=>toast("خطا در کانال صوتی تماس.");
+  ws.onclose=()=>{if(currentCall&&currentCall.status==="connecting")finishDirectCall(false,"ارتباط صوتی قطع شد.")};
+}
+function createCallPeerConnection(){
+  callPeerConnection=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+  callLocalStream?.getTracks().forEach(track=>callPeerConnection.addTrack(track,callLocalStream));
+  callPeerConnection.onicecandidate=e=>{if(e.candidate)sendCallSignal({candidate:e.candidate})};
+  callPeerConnection.ontrack=e=>{
+    let audio=document.getElementById("direct-call-audio");
+    if(!audio){audio=document.createElement("audio");audio.id="direct-call-audio";audio.autoplay=true;document.body.appendChild(audio)}
+    audio.srcObject=e.streams[0];
+  };
+  callPeerConnection.onconnectionstatechange=()=>{
+    if(callPeerConnection?.connectionState==="connected"){
+      currentCall.status="active";const state=$("callStateText");if(state)state.textContent="تماس برقرار است.";
+    }
+    if(["failed","disconnected"].includes(callPeerConnection?.connectionState)){
+      const state=$("callStateText");if(state)state.textContent="ارتباط ناپایدار است؛ شبکه را بررسی کنید.";
+    }
+  };
+}
+function sendCallSignal(signal){if(callMediaSocket?.readyState===WebSocket.OPEN)callMediaSocket.send(JSON.stringify({type:"signal",signal}))}
+async function handleCallSignal(signal){
+  if(!callPeerConnection)createCallPeerConnection();
+  if(signal?.description){
+    await callPeerConnection.setRemoteDescription(new RTCSessionDescription(signal.description));
+    for(const candidate of pendingIceCandidates.splice(0)){
+      try{await callPeerConnection.addIceCandidate(new RTCIceCandidate(candidate))}catch(e){console.warn(e)}
+    }
+    if(signal.description.type==="offer"){
+      const answer=await callPeerConnection.createAnswer();await callPeerConnection.setLocalDescription(answer);
+      sendCallSignal({description:callPeerConnection.localDescription});
+    }
+  }else if(signal?.candidate){
+    if(callPeerConnection.remoteDescription)await callPeerConnection.addIceCandidate(new RTCIceCandidate(signal.candidate));
+    else pendingIceCandidates.push(signal.candidate);
+  }
+}
+function finishDirectCall(notify=false,message=""){
+  if(notify&&currentCall?.id)sendPresence({type:"call_end",call_id:currentCall.id});
+  clearTimeout(callTimeout);callTimeout=null;
+  if(callMediaSocket){callMediaSocket.onclose=null;callMediaSocket.close();callMediaSocket=null}
+  if(callPeerConnection){callPeerConnection.close();callPeerConnection=null}
+  callLocalStream?.getTracks().forEach(track=>track.stop());callLocalStream=null;
+  document.getElementById("direct-call-audio")?.remove();pendingIceCandidates=[];currentCall=null;
+  closeModal();if(message)toast(message);
+}
+
+if("serviceWorker" in navigator && location.protocol.startsWith("http")){navigator.serviceWorker.register("/sw.js").catch(()=>{});}
+startApp();

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#030914"><link rel="manifest" href="/manifest.webmanifest"><title>ورماخ‌رسان | WORMAKH RASAN</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="toast" class="toast"></div>
+<section id="auth" class="auth-wrap">
+  <div class="auth-card">
+    <div class="brand-mark">➤</div><div class="brand-title">ورماخ‌رسان</div><div class="brand-sub">WORMAKH RASAN · ارتباطی فراتر</div>
+    <div class="auth-tabs"><button class="tab active" id="loginTab">ورود</button><button class="tab" id="registerTab">ثبت‌نام</button></div>
+    <form id="loginForm" class="auth-form">
+      <label>نام کاربری</label><input id="loginUser" autocomplete="username" placeholder="مثلاً Radvin" required>
+      <label>رمز عبور</label><input id="loginPass" type="password" autocomplete="current-password" placeholder="رمز عبور" required>
+      <button class="primary wide">ورود به حساب</button>
+    </form>
+    <form id="registerForm" class="auth-form hidden">
+      <label>نام نمایشی</label><input id="regDisplay" placeholder="نام شما">
+      <label>یوزرنیم (بدون فاصله)</label><input id="regUser" minlength="3" maxlength="40" required>
+      <label>رمز عبور (حداقل ۸ کاراکتر)</label><input id="regPass" type="password" minlength="8" required>
+      <button class="primary wide">ساخت حساب</button>
+    </form>
+    <div class="demo-info"><b>حساب‌های پیش‌فرض آزمایشی</b><br>Radvin / 1234 · sam / 1234 · Nima / 1234<br><small>این رمزها فقط برای نسخه آزمایشی محلی هستند.</small></div>
+  </div>
+</section>
+<div id="app" class="app hidden">
+  <aside class="sidebar panel">
+    <div class="brand"><div class="brand-icon">➤</div><div><b>ورماخ‌رسان</b><small>WORMAKH RASAN</small></div></div>
+    <nav>
+      <button class="nav-item active" data-view="chats">▣ <span>چت‌ها</span></button>
+      <button class="nav-item" data-view="groups">♧ <span>گروه‌ها</span></button>
+      <button class="nav-item" data-view="channels">◈ <span>کانال‌ها</span></button>
+      <button class="nav-item voice-nav" id="voiceNav" title="اتاق عمومی ویس‌کال؛ همیشه در دسترس">◉ <span>اتاق ویس‌کال عمومی</span><em class="always-on">LIVE</em></button>
+      <button class="nav-item" data-view="settings">⚙ <span>تنظیمات</span></button>
+      <button class="nav-item" data-view="profile">♙ <span>پروفایل من</span></button>
+      <button class="nav-item hidden" id="adminNav" data-view="admin">♛ <span>مدیریت</span></button>
+    </nav>
+    <div class="sidebar-bottom"><span class="online-dot"></span> آنلاین <small>نسخه 2.0</small></div>
+    <button id="logoutBtn" class="logout">خروج از حساب ↗</button>
+  </aside>
+
+  <aside class="chat-list panel">
+    <div class="list-top"><div class="list-title">پیام‌ها</div><button id="newDmBtn" class="icon-btn" title="گفت‌وگوی جدید">＋</button></div>
+    <input id="searchBox" class="search" placeholder="جستجو در چت‌ها و کاربران...">
+    <div id="chatItems" class="items"></div>
+    <div class="list-separator">کاربران</div>
+    <div id="userItems" class="items users-list"></div>
+  </aside>
+
+  <main class="conversation panel">
+    <header class="conversation-head">
+      <div id="chatAvatar" class="avatar">W</div>
+      <div class="head-meta"><b id="chatTitle">اتاق چت عمومی</b><small id="chatSubtitle">همه کاربران · آنلاین</small></div>
+      <div class="head-actions"><button class="icon-btn" id="voiceCallBtn" title="تماس صوتی">☎</button><button class="icon-btn" id="chatInfoBtn" title="اطلاعات">ⓘ</button></div>
+    </header>
+    <div id="founderNotice" class="founder-notice hidden">✦ شما در حال چت با بنیان‌گذار برنامه هستید ✦</div>
+    <section id="messageList" class="messages">
+      <div class="empty-state"><div>➤</div><b>به ورماخ‌رسان خوش آمدید</b><span>یک گفت‌وگو را انتخاب کنید.</span></div>
+    </section>
+    <form id="composer" class="composer">
+      <button type="button" class="icon-btn" id="emojiBtn">☺</button>
+      <input id="messageInput" maxlength="4000" placeholder="پیام خود را بنویسید..." autocomplete="off">
+      <button type="button" class="icon-btn" id="attachBtn" title="پیوست (به‌زودی)">⌁</button>
+      <button class="send-btn" title="ارسال">➤</button>
+    </form>
+  </main>
+
+  <aside class="details panel" id="detailsPanel">
+    <div class="details-title">پروفایل و اطلاعات</div>
+    <div class="profile-summary">
+      <div id="detailAvatar" class="big-avatar">R</div>
+      <h2 id="detailName">Radvin <span class="verified">✔</span></h2>
+      <div id="detailTag" class="tagline">بنیان‌گذار ورماخ‌رسان</div>
+      <div id="detailBio" class="bio-box">سازنده و بنیان‌گذار ورماخ‌رسان 👑</div>
+      <button id="openProfileBtn" class="primary wide">ویرایش پروفایل</button>
+    </div>
+    <div class="detail-links">
+      <button data-view="settings">⚙ تنظیمات حساب</button>
+      <button data-view="profile">♙ پروفایل و عکس</button>
+      <button id="privacyBtn">⬡ حریم خصوصی</button>
+    </div>
+    <div id="voiceDock" class="voice-dock hidden"><b>اتاق ویس‌کال فعال</b><span id="voiceStatus">در حال اتصال...</span><button id="leaveVoiceBtn" class="danger wide">خروج از تماس</button></div>
+  </aside>
+</div>
+
+<div id="modalBackdrop" class="modal-backdrop hidden"><div class="modal panel"><button id="closeModal" class="modal-close">×</button><div id="modalContent"></div></div></div>
+<script src="/config.js"></script><script src="/app.js"></script>
+</body></html>
