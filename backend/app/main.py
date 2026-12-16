@@ -22,6 +22,7 @@ from sqlalchemy import (
     UniqueConstraint, JSON, or_
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from sqlalchemy import inspect as sa_inspect
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,6 +60,9 @@ class User(Base):
     verified = Column(Boolean, default=False)
     avatar_url = Column(String(500), default="")
     settings = Column(JSON, default=dict)
+    warning_count = Column(Integer, default=0, nullable=False)
+    muted_until = Column(DateTime(timezone=True), nullable=True)
+    banned = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class Chat(Base):
@@ -85,9 +89,54 @@ class Message(Base):
     chat_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     body = Column(Text, nullable=False)
+    reply_to_id = Column(Integer, ForeignKey("messages.id"), nullable=True)
+    forwarded_from = Column(String(160), default="")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
+class ModerationAction(Base):
+    __tablename__ = "moderation_actions"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    actor_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    action = Column(String(30), nullable=False)
+    reason = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+class CourtCase(Base):
+    __tablename__ = "court_cases"
+    id = Column(Integer, primary_key=True)
+    chat_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), unique=True, nullable=False)
+    judge_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    jury_ids = Column(JSON, default=list)
+    assistant_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    lawyer_ids = Column(JSON, default=list)
+    client_ids = Column(JSON, default=list)
+    current_speaker_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    speaking_mode = Column(String(10), default="text")
+    state = Column(String(20), default="open")
+    verdict = Column(Text, default="")
+    verdict_action = Column(String(20), default="")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
 Base.metadata.create_all(bind=engine)
+
+# Lightweight additive migration for existing SQLite/PostgreSQL installations.
+with engine.begin() as conn:
+    existing_user_cols = {c["name"] for c in sa_inspect(engine).get_columns("users")}
+    for col, ddl in {
+        "warning_count": "INTEGER NOT NULL DEFAULT 0",
+        "muted_until": "TIMESTAMP NULL",
+        "banned": "BOOLEAN NOT NULL DEFAULT FALSE",
+    }.items():
+        if col not in existing_user_cols:
+            conn.exec_driver_sql(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+    existing_message_cols = {c["name"] for c in sa_inspect(engine).get_columns("messages")}
+    for col, ddl in {
+        "reply_to_id": "INTEGER NULL",
+        "forwarded_from": "VARCHAR(160) DEFAULT ''",
+    }.items():
+        if col not in existing_message_cols:
+            conn.exec_driver_sql(f"ALTER TABLE messages ADD COLUMN {col} {ddl}")
 
 def get_db():
     db = SessionLocal()
@@ -153,6 +202,8 @@ def user_payload(user: User) -> dict:
         "bio": user.bio or "", "tag": user.tag or "", "role": user.role,
         "verified": bool(user.verified), "avatar_url": user.avatar_url or "",
         "settings": user.settings or {}, "is_admin": is_admin(user),
+        "warning_count": int(user.warning_count or 0), "muted_until": user.muted_until.isoformat() if user.muted_until else None,
+        "banned": bool(user.banned),
         "created_at": user.created_at.isoformat() if user.created_at else None,
     }
 
@@ -265,15 +316,32 @@ class TagIn(BaseModel):
 class VerifyIn(BaseModel):
     verified: bool
 
+class CourtAssignIn(BaseModel):
+    jury_ids: list[int] = Field(default_factory=list, max_length=12)
+    assistant_id: Optional[int] = None
+    lawyer_ids: list[int] = Field(default_factory=list, max_length=8)
+    client_ids: list[int] = Field(default_factory=list, max_length=8)
+
+class CourtTurnIn(BaseModel):
+    speaker_id: Optional[int] = None
+    mode: str = "text"
+
+class CourtVerdictIn(BaseModel):
+    verdict: str = Field(min_length=2, max_length=2000)
+    action: str = "close"
+    target_user_id: Optional[int] = None
+
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "WORMAKH RASAN", "version": "2.1.0"}
+    return {"ok": True, "service": "WORMAKH RASAN", "version": "2.2.0"}
 
 @app.post("/api/auth/login")
 def login(data: LoginIn, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.username.ilike(data.username.strip())).first()
     if not user or not verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="نام کاربری یا رمز عبور اشتباه است.")
+    if user.banned:
+        raise HTTPException(status_code=403, detail="این حساب با حکم دادگاه مسدود شده است.")
     return {"access_token": create_token(user), "token_type": "bearer", "user": user_payload(user)}
 
 @app.post("/api/auth/register", status_code=201)
@@ -376,8 +444,8 @@ def open_dm(username: str, user: User = Depends(get_current_user), db: Session =
 def create_chat(data: RoomIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     require_admin(user)
     kind = data.kind.strip().lower()
-    if kind not in ("group", "channel"):
-        raise HTTPException(status_code=400, detail="نوع اتاق باید گروه یا کانال باشد.")
+    if kind not in ("group", "channel", "court"):
+        raise HTTPException(status_code=400, detail="نوع اتاق باید گروه، کانال یا دادگاه باشد.")
     slug = f"{kind}-{uuid.uuid4().hex[:12]}"
     chat = Chat(name=data.name.strip(), description=data.description.strip(), kind=kind,
                 slug=slug, created_by=user.id)
@@ -387,6 +455,9 @@ def create_chat(data: RoomIn, user: User = Depends(get_current_user), db: Sessio
     for member in db.query(User).all():
         add_member(db, chat.id, member.id)
     db.commit()
+    if kind == "court":
+        db.add(CourtCase(chat_id=chat.id, judge_id=user.id))
+        db.commit()
     return chat_payload(chat, user.id, db)
 
 @app.post("/api/chats/{chat_id}/join")
@@ -411,7 +482,11 @@ def get_messages(chat_id: int, before_id: Optional[int] = None, limit: int = 60,
     result = []
     for m in reversed(msgs):
         sender = db.get(User, m.user_id)
+        reply = db.get(Message, m.reply_to_id) if m.reply_to_id else None
         result.append({"id": m.id, "chat_id": m.chat_id, "body": m.body,
+                       "reply_to_id": m.reply_to_id,
+                       "reply_preview": reply.body[:180] if reply else "",
+                       "forwarded_from": m.forwarded_from or "",
                        "created_at": m.created_at.isoformat() if m.created_at else None,
                        "sender": user_payload(sender) if sender else None})
     return result
@@ -448,6 +523,127 @@ presence_sockets: dict[int, set[WebSocket]] = {}
 pending_calls: dict[str, dict] = {}
 call_media_sockets: dict[str, dict[int, WebSocket]] = {}
 
+@app.patch("/api/admin/users/{user_id}/unban")
+def unban_user(user_id: int, actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_admin(actor)
+    target=db.get(User,user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد.")
+    target.banned=False; target.muted_until=None; target.warning_count=0
+    db.add(ModerationAction(user_id=user_id, actor_id=actor.id, action="unban", reason="رفع مسدودی توسط مدیر"))
+    db.commit()
+    return {"ok":True}
+
+@app.get("/api/admin/moderation")
+def moderation_list(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_admin(user)
+    rows = db.query(ModerationAction).order_by(ModerationAction.id.desc()).limit(100).all()
+    return [{"id": r.id, "user_id": r.user_id, "actor_id": r.actor_id,
+             "action": r.action, "reason": r.reason,
+             "created_at": r.created_at.isoformat() if r.created_at else None}
+            for r in rows]
+
+@app.post("/api/admin/users/{user_id}/warning")
+async def warn_user(user_id: int, data: dict, actor: User = Depends(get_current_user),
+                    db: Session = Depends(get_db)):
+    require_admin(actor)
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد.")
+    target.warning_count = int(target.warning_count or 0) + 1
+    action = "warning"
+    if target.warning_count >= 2:
+        target.muted_until = datetime.now(timezone.utc) + timedelta(hours=48)
+        action = "mute_48h"
+        target.warning_count = 0
+    db.add(ModerationAction(user_id=user_id, actor_id=actor.id, action=action,
+                            reason=str(data.get("reason", "نقض قوانین"))[:500]))
+    db.commit()
+    until = target.muted_until.isoformat() if target.muted_until else None
+    await send_user_event(user_id, {"type":"moderation", "action":action,
+                                    "muted_until":until, "message":
+                                    "به دلیل دریافت دو اخطار، ارسال پیام شما تا ۴۸ ساعت در همه گروه‌ها محدود شد."
+                                    if action == "mute_48h" else "یک اخطار برای حساب شما ثبت شد."})
+    return {"ok": True, "warning_count": target.warning_count, "muted_until": until}
+
+@app.get("/api/chats/{chat_id}/court")
+def get_court(chat_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    case = db.query(CourtCase).filter_by(chat_id=chat_id).first()
+    if not case or not db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user.id).first():
+        raise HTTPException(status_code=404, detail="پرونده دادگاه پیدا نشد.")
+    return {"judge_id":case.judge_id, "jury_ids":case.jury_ids or [],
+            "assistant_id":case.assistant_id, "lawyer_ids":case.lawyer_ids or [],
+            "client_ids":case.client_ids or [], "current_speaker_id":case.current_speaker_id,
+            "speaking_mode":case.speaking_mode, "state":case.state,
+            "verdict":case.verdict, "verdict_action":case.verdict_action}
+
+@app.patch("/api/chats/{chat_id}/court/assign")
+def court_assign(chat_id: int, data: CourtAssignIn, user: User = Depends(get_current_user),
+                 db: Session = Depends(get_db)):
+    case = db.query(CourtCase).filter_by(chat_id=chat_id).first()
+    if not case or case.judge_id != user.id:
+        raise HTTPException(status_code=403, detail="فقط قاضی پرونده می‌تواند نقش‌ها را تعیین کند.")
+    valid_ids = set(r[0] for r in db.query(ChatMember.user_id).filter_by(chat_id=chat_id).all())
+    ids = set(data.jury_ids + data.lawyer_ids + data.client_ids + ([data.assistant_id] if data.assistant_id else []))
+    if not ids.issubset(valid_ids):
+        raise HTTPException(status_code=400, detail="همه افراد انتخاب‌شده باید عضو اتاق دادگاه باشند.")
+    case.jury_ids=data.jury_ids; case.assistant_id=data.assistant_id
+    case.lawyer_ids=data.lawyer_ids; case.client_ids=data.client_ids
+    db.commit()
+    return {"ok":True}
+
+@app.patch("/api/chats/{chat_id}/court/turn")
+async def court_turn(chat_id: int, data: CourtTurnIn, user: User = Depends(get_current_user),
+               db: Session = Depends(get_db)):
+    case = db.query(CourtCase).filter_by(chat_id=chat_id).first()
+    if not case or case.judge_id != user.id:
+        raise HTTPException(status_code=403, detail="فقط قاضی می‌تواند نوبت صحبت را تعیین کند.")
+    if data.mode not in ("text", "voice"):
+        raise HTTPException(status_code=400, detail="حالت صحبت نامعتبر است.")
+    if data.speaker_id is not None:
+        allowed = {case.assistant_id, *(case.jury_ids or []), *(case.lawyer_ids or []), *(case.client_ids or []), case.judge_id}
+        if data.speaker_id not in allowed:
+            raise HTTPException(status_code=400, detail="این شخص در جایگاه دادگاه نیست.")
+    case.current_speaker_id=data.speaker_id; case.speaking_mode=data.mode
+    db.commit()
+    for ws, info in list(voice_sockets.get(chat_id, {}).items()):
+        try:
+            await ws.send_json({"type":"court_turn_changed","speaker_id":data.speaker_id,"mode":data.mode})
+        except Exception:
+            pass
+    return {"ok":True}
+
+@app.post("/api/chats/{chat_id}/court/verdict")
+async def court_verdict(chat_id: int, data: CourtVerdictIn, user: User = Depends(get_current_user),
+                        db: Session = Depends(get_db)):
+    case = db.query(CourtCase).filter_by(chat_id=chat_id).first()
+    if not case or case.judge_id != user.id:
+        raise HTTPException(status_code=403, detail="فقط قاضی می‌تواند حکم صادر کند.")
+    if data.action not in ("close", "mute", "ban"):
+        raise HTTPException(status_code=400, detail="نوع حکم نامعتبر است.")
+    case.verdict=data.verdict; case.verdict_action=data.action; case.state="closed"
+    if data.action == "mute" and data.target_user_id:
+        target=db.get(User, data.target_user_id)
+        if target:
+            target.muted_until=datetime.now(timezone.utc)+timedelta(hours=48)
+            db.add(ModerationAction(user_id=target.id, actor_id=user.id, action="court_mute",
+                                    reason=data.verdict[:500]))
+    elif data.action == "ban" and data.target_user_id:
+        target=db.get(User, data.target_user_id)
+        if target:
+            target.banned=True
+            db.add(ModerationAction(user_id=target.id, actor_id=user.id, action="court_ban",
+                                    reason=data.verdict[:500]))
+    db.commit()
+    await broadcast_chat(chat_id, {"type":"court_verdict","verdict":data.verdict,
+                                   "action":data.action,"target_user_id":data.target_user_id})
+    for ws, info in list(voice_sockets.get(chat_id, {}).items()):
+        try:
+            await ws.send_json({"type":"court_closed"})
+        except Exception:
+            pass
+    return {"ok":True}
+
 async def send_user_event(user_id: int, payload: dict):
     dead = []
     for ws in list(presence_sockets.get(user_id, set())):
@@ -476,7 +672,7 @@ async def chat_ws(websocket: WebSocket, chat_id: int, token: str):
             user = get_user_from_token(token, db)
             chat = db.get(Chat, chat_id)
             member = db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user.id).first()
-            if not chat or not member:
+            if not chat or not member or user.banned:
                 await websocket.close(code=1008)
                 return
         except Exception:
@@ -487,25 +683,89 @@ async def chat_ws(websocket: WebSocket, chat_id: int, token: str):
         await websocket.send_json({"type": "connected", "chat_id": chat_id})
         while True:
             data = await websocket.receive_json()
+            db.refresh(user)
+            if user.banned:
+                await websocket.send_json({"type":"error","message":"این حساب با حکم دادگاه مسدود شده است."})
+                await websocket.close(code=1008)
+                break
             body = str(data.get("body", "")).strip()
             if not body:
                 continue
+            db.refresh(user)
+            now = datetime.now(timezone.utc)
+            if user.muted_until:
+                muted_until = user.muted_until
+                if muted_until.tzinfo is None:
+                    muted_until = muted_until.replace(tzinfo=timezone.utc)
+                if muted_until > now:
+                    await websocket.send_json({"type":"error","message":f"حساب شما تا {muted_until.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M')} از ارسال پیام در همه گروه‌ها محروم است."})
+                    continue
+                user.muted_until = None
+                db.commit()
+            if chat.kind == "court":
+                case = db.query(CourtCase).filter_by(chat_id=chat_id).first()
+                if case and case.state == "closed":
+                    await websocket.send_json({"type":"error","message":"این پرونده مختومه شده است."})
+                    continue
+                if case and case.current_speaker_id != user.id and user.id != case.judge_id:
+                    await websocket.send_json({"type":"error","message":"در حال حاضر نوبت صحبت شما نیست؛ فقط قاضی می‌تواند نوبت بدهد."})
+                    continue
+                if case and case.speaking_mode == "voice":
+                    await websocket.send_json({"type":"error","message":"حالت این نوبت صدای زنده است؛ برای صحبت از دکمه تماس اتاق دادگاه استفاده کنید."})
+                    continue
             if chat.kind == "channel" and not is_admin(user):
                 await websocket.send_json({"type": "error", "message": "ارسال پیام در کانال فقط برای مدیران مجاز است."})
                 continue
             if len(body) > 4000:
                 await websocket.send_json({"type": "error", "message": "پیام بیش از حد طولانی است."})
                 continue
-            msg = Message(chat_id=chat_id, user_id=user.id, body=body)
+            # Rate/duplicate spam detection: 5 messages in 8 seconds or 3 identical messages in 60 seconds.
+            recent = db.query(Message).filter(Message.user_id == user.id,
+                Message.created_at >= now - timedelta(seconds=8)).count()
+            duplicate = db.query(Message).filter(Message.user_id == user.id,
+                Message.body == body, Message.created_at >= now - timedelta(seconds=60)).count()
+            if recent >= 5 or duplicate >= 2:
+                user.warning_count = int(user.warning_count or 0) + 1
+                action = "warning"
+                notice = "ارسال پیام‌های تکراری یا سریع شناسایی شد؛ اخطار دریافت کردید."
+                if user.warning_count >= 2:
+                    user.warning_count = 0
+                    user.muted_until = now + timedelta(hours=48)
+                    action = "mute_48h"
+                    notice = "دو اخطار دریافت کردید؛ ارسال پیام شما تا ۴۸ ساعت در همه گروه‌ها محدود شد."
+                db.add(ModerationAction(user_id=user.id, actor_id=None, action=action, reason="تشخیص خودکار ضداسپم"))
+                db.commit()
+                moderation_payload={"type":"moderation","action":action,"message":notice,
+                    "muted_until":user.muted_until.isoformat() if user.muted_until else None}
+                await websocket.send_json(moderation_payload)
+                await send_user_event(user.id, moderation_payload)
+                continue
+            reply_to_id = data.get("reply_to_id")
+            reply_to_id = int(reply_to_id) if str(reply_to_id or "").isdigit() else None
+            if reply_to_id and not db.query(Message).filter_by(id=reply_to_id, chat_id=chat_id).first():
+                reply_to_id = None
+            forwarded_from = str(data.get("forwarded_from", ""))[:160]
+            msg = Message(chat_id=chat_id, user_id=user.id, body=body,
+                          reply_to_id=reply_to_id, forwarded_from=forwarded_from)
             db.add(msg)
             db.commit()
             db.refresh(msg)
             payload = {"type": "message", "message": {
                 "id": msg.id, "chat_id": chat_id, "body": msg.body,
+                "reply_to_id": msg.reply_to_id,
+                "reply_preview": (db.get(Message, msg.reply_to_id).body[:180] if msg.reply_to_id and db.get(Message, msg.reply_to_id) else ""),
+                "forwarded_from": msg.forwarded_from or "",
                 "created_at": msg.created_at.isoformat() if msg.created_at else None,
                 "sender": user_payload(user)
             }}
             await broadcast_chat(chat_id, payload)
+            for member_row in db.query(ChatMember).filter_by(chat_id=chat_id).all():
+                if member_row.user_id != user.id:
+                    await send_user_event(member_row.user_id, {
+                        "type":"new_message_notification", "chat_id":chat_id,
+                        "chat_name":chat.name, "sender":user.display_name,
+                        "body":body[:180]
+                    })
     except WebSocketDisconnect:
         pass
     finally:
@@ -520,9 +780,15 @@ async def voice_ws(websocket: WebSocket, room_id: int, token: str):
         try:
             user = get_user_from_token(token, db)
             member = db.query(ChatMember).filter_by(chat_id=room_id, user_id=user.id).first()
-            if not member:
+            room_chat = db.get(Chat, room_id)
+            if not member or not room_chat or user.banned:
                 await websocket.close(code=1008)
                 return
+            if room_chat.kind == "court":
+                case = db.query(CourtCase).filter_by(chat_id=room_id).first()
+                if not case or case.state == "closed" or case.speaking_mode != "voice" or (case.current_speaker_id != user.id and case.judge_id != user.id):
+                    await websocket.close(code=1008)
+                    return
         except Exception:
             await websocket.close(code=1008)
             return
@@ -539,6 +805,15 @@ async def voice_ws(websocket: WebSocket, room_id: int, token: str):
                     pass
         while True:
             data = await websocket.receive_json()
+            db.refresh(user)
+            if user.banned:
+                await websocket.close(code=1008)
+                break
+            if room_chat.kind == "court":
+                case = db.query(CourtCase).filter_by(chat_id=room_id).first()
+                if not case or case.state == "closed" or (case.current_speaker_id != user.id and case.judge_id != user.id):
+                    await websocket.send_json({"type":"court_turn_changed","speaker_id":case.current_speaker_id if case else None})
+                    continue
             target_id = data.get("target")
             if data.get("type") == "signal" and target_id:
                 outgoing = {"type": "signal", "from": user.id, "signal": data.get("signal")}
@@ -584,8 +859,9 @@ async def presence_ws(websocket: WebSocket, token: str):
                 except (TypeError, ValueError):
                     await websocket.send_json({"type": "call_error", "message": "کاربر مقصد معتبر نیست."})
                     continue
-                if target_id == user.id or not db.get(User, target_id):
-                    await websocket.send_json({"type": "call_error", "message": "کاربر مقصد پیدا نشد."})
+                target_user = db.get(User, target_id)
+                if target_id == user.id or not target_user or user.banned or target_user.banned:
+                    await websocket.send_json({"type": "call_error", "message": "کاربر مقصد پیدا نشد یا دسترسی تماس ندارد."})
                     continue
                 if not presence_sockets.get(target_id):
                     await websocket.send_json({"type": "call_error", "message": "این کاربر اکنون آنلاین نیست."})
@@ -606,10 +882,10 @@ async def presence_ws(websocket: WebSocket, token: str):
                 target = db.get(User, target_id)
                 await send_user_event(target_id, {
                     "type": "incoming_call", "call_id": call_id,
-                    "caller": user_payload(user),
+                    "caller": user_payload(user), "video": bool(data.get("video")) ,
                 })
                 await websocket.send_json({"type": "call_ringing", "call_id": call_id,
-                                           "callee": user_payload(target)})
+                                           "callee": user_payload(target), "video": bool(data.get("video"))})
             elif event == "call_response":
                 call_id = str(data.get("call_id", ""))
                 call = pending_calls.get(call_id)

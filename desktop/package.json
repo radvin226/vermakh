@@ -1,9 +1,13 @@
 {
   "name": "wormakh-rasan-desktop",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "private": true,
   "description": "WORMAKH RASAN desktop shell",
   "main": "main.js",
-  "scripts": {"start": "electron ."},
-  "devDependencies": {"electron": "^35.0.0"}
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
 }

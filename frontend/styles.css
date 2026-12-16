@@ -36,3 +36,39 @@ nav{padding-top:16px}.nav-item{border:0;background:transparent;width:100%;text-a
 @media(max-width:1200px){.voice-nav .always-on{display:none}}
 
 .voice-nav.in-call{background:#063f35;border:1px solid #20a879;color:#8cffcb}
+
+/* WORMAKH RASAN 2.2 feature pack */
+.mobile-back{display:none}
+.message-tools{display:flex;gap:12px;margin-top:5px}
+.message-tools button{border:0;background:transparent;color:#8dcfff;font-size:10px;padding:2px}
+.reply-preview,.forwarded-label{font-size:11px;color:#a8d7ff;background:#06182c;border-right:2px solid #35a9ff;padding:5px 8px;margin:3px 0 7px;border-radius:5px}
+.reply-bar{display:flex;align-items:center;justify-content:space-between;padding:7px 14px;background:#08264a;border-top:1px solid #1763a5;color:#a9dfff;font-size:11px}
+.reply-bar b{font-weight:normal}
+.reply-bar button{border:0;background:none;color:white;font-size:20px}
+.emoji-grid{display:grid;grid-template-columns:repeat(8,1fr);gap:5px}
+.emoji-choice{font-size:23px;background:#0a1c31;border:1px solid #1b426a;border-radius:8px;padding:7px}
+.call-video{width:100%;max-height:42vh;object-fit:cover;border-radius:13px;background:#000;margin-top:12px}
+.court-tools{padding:9px 14px;background:#091f38;border-bottom:1px solid #1b5790;font-size:11px;color:#b9ddff}
+.court-tools #courtJudgeTools{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.court-tools button{border:1px solid #27669d;background:#0c3156;border-radius:8px;padding:7px 10px;color:#d4edff;font-size:11px}
+@media(max-width:760px){
+  .app{display:block;height:100dvh;padding:0;min-height:0}
+  .sidebar{position:fixed;z-index:20;bottom:0;left:0;right:0;height:62px;padding:4px 8px;border-radius:14px 14px 0 0;display:flex;flex-direction:row;align-items:center}
+  .sidebar .brand,.sidebar-bottom,.sidebar .logout{display:none}
+  .sidebar nav{display:flex;justify-content:space-around;align-items:center;width:100%;padding:0;gap:3px}
+  .nav-item{width:auto;flex:1;margin:0;padding:9px 2px;font-size:17px}
+  .nav-item span{display:block;font-size:9px;margin:2px 0 0}
+  .nav-item em{display:none}
+  .chat-list{display:flex;position:fixed;inset:0 0 62px 0;z-index:15;border-radius:0;overflow:auto}
+  .conversation{display:none;position:fixed;inset:0 0 62px 0;border-radius:0}
+  .app.chat-open .chat-list{display:none}
+  .app.chat-open .conversation{display:flex}
+  .mobile-back{display:inline-grid;place-items:center;font-size:29px;flex:0 0 34px}
+  .conversation-head{height:62px;padding:7px 8px;gap:6px}
+  .head-meta b{font-size:13px}
+  .head-actions .icon-btn{width:33px;height:33px}
+  .message{max-width:90%}
+  .messages{padding:10px}
+  .composer{min-height:60px}
+  .emoji-grid{grid-template-columns:repeat(7,1fr)}
+}

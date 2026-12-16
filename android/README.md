@@ -15,3 +15,6 @@ npx cap open android
 5. مجوز میکروفون و اینترنت از فایل `AndroidManifest.permissions.xml` را در Manifest اندروید ادغام کنید؛ سپس از Android Studio خروجی APK بسازید.
 
 برای تماس صوتی، سرور باید HTTPS/WSS داشته باشد و ممکن است TURN server هم لازم شود.
+
+
+نسخه ۲.۲ برای تماس تصویری به مجوز CAMERA و RECORD_AUDIO و برای اعلان‌های سیستم به POST_NOTIFICATIONS نیاز دارد؛ مجوزهای فایل `AndroidManifest.permissions.xml` را در مانیفست برنامه ادغام کنید. برای اعلان Push در حالت بسته بودن کامل برنامه، اتصال سرویس Push مانند Firebase هنوز باید جداگانه پیکربندی شود.

@@ -22,7 +22,6 @@
       <label>رمز عبور (حداقل ۸ کاراکتر)</label><input id="regPass" type="password" minlength="8" required>
       <button class="primary wide">ساخت حساب</button>
     </form>
-    <div class="demo-info"><b>حساب‌های پیش‌فرض آزمایشی</b><br>Radvin / 1234 · sam / 1234 · Nima / 1234<br><small>این رمزها فقط برای نسخه آزمایشی محلی هستند.</small></div>
   </div>
 </section>
 <div id="app" class="app hidden">
@@ -37,7 +36,7 @@
       <button class="nav-item" data-view="profile">♙ <span>پروفایل من</span></button>
       <button class="nav-item hidden" id="adminNav" data-view="admin">♛ <span>مدیریت</span></button>
     </nav>
-    <div class="sidebar-bottom"><span class="online-dot"></span> آنلاین <small>نسخه 2.0</small></div>
+    <div class="sidebar-bottom"><span class="online-dot"></span> آنلاین <small>نسخه 2.2</small></div>
     <button id="logoutBtn" class="logout">خروج از حساب ↗</button>
   </aside>
 
@@ -51,14 +50,20 @@
 
   <main class="conversation panel">
     <header class="conversation-head">
+      <button id="mobileBack" class="icon-btn mobile-back" title="بازگشت به فهرست">‹</button>
       <div id="chatAvatar" class="avatar">W</div>
       <div class="head-meta"><b id="chatTitle">اتاق چت عمومی</b><small id="chatSubtitle">همه کاربران · آنلاین</small></div>
       <div class="head-actions"><button class="icon-btn" id="voiceCallBtn" title="تماس صوتی">☎</button><button class="icon-btn" id="chatInfoBtn" title="اطلاعات">ⓘ</button></div>
     </header>
     <div id="founderNotice" class="founder-notice hidden">✦ شما در حال چت با بنیان‌گذار برنامه هستید ✦</div>
+    <div id="courtTools" class="court-tools hidden">
+      <span id="courtStatus">دادگاه آماده است.</span>
+      <div id="courtJudgeTools" class="hidden"><button id="courtAssignBtn">تعیین جایگاه‌ها</button><button id="courtTurnBtn">نوبت صحبت</button><button id="courtVerdictBtn">صدور حکم</button></div>
+    </div>
     <section id="messageList" class="messages">
       <div class="empty-state"><div>➤</div><b>به ورماخ‌رسان خوش آمدید</b><span>یک گفت‌وگو را انتخاب کنید.</span></div>
     </section>
+    <div id="replyBar" class="reply-bar hidden"><span>پاسخ به: <b id="replyText"></b></span><button id="cancelReply">×</button></div>
     <form id="composer" class="composer">
       <button type="button" class="icon-btn" id="emojiBtn">☺</button>
       <input id="messageInput" maxlength="4000" placeholder="پیام خود را بنویسید..." autocomplete="off">
