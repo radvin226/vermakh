@@ -27,10 +27,12 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
 FRONTEND_DIR = ROOT / "frontend"
-UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(ROOT / "backend" / "uploads")))
+DATA_DIR = ROOT / ".data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(DATA_DIR / "uploads")))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'backend' / 'wormakh.db'}")
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'wormakh.db'}")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
 elif DATABASE_URL.startswith("postgresql://"):
@@ -194,8 +196,12 @@ def seed_data():
         for username, display, role, tag in defaults:
             user = db.query(User).filter_by(username=username).first()
             if not user:
+                if role in ("founder", "owner"):
+                    initial_password = os.getenv("WORMAKH_ADMIN_PASSWORD", "1234")
+                else:
+                    initial_password = os.getenv("WORMAKH_DEMO_PASSWORD", "1234")
                 user = User(
-                    username=username, password_hash=hash_password("1234"),
+                    username=username, password_hash=hash_password(initial_password),
                     display_name=display, role=role, tag=tag, verified=True,
                     bio=("سازنده و بنیان‌گذار ورماخ‌رسان 👑" if username == "Radvin" else ""),
                     settings={"theme": "dark", "notifications": True, "privacy": "everyone"},

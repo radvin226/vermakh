@@ -1,0 +1,7 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+SQLAlchemy==2.0.40
+PyJWT==2.10.1
+python-multipart==0.0.20
+python-dotenv==1.0.1
+psycopg[binary]==3.2.6
