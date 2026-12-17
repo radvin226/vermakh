@@ -12,6 +12,16 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
   app:
     build:
       context: .
@@ -21,6 +31,7 @@ services:
       SECRET_KEY: replace-with-a-long-random-secret-before-deploying
       TOKEN_HOURS: 168
       UPLOAD_DIR: /data/uploads
+      REDIS_URL: redis://redis:6379/0
       CORS_ORIGINS: "*"
     ports:
       - "8000:8000"
@@ -29,6 +40,9 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 volumes:
   pgdata:
   uploads:
+  redisdata:

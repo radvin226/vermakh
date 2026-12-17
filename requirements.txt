@@ -7,3 +7,4 @@ python-dotenv==1.0.1
 psycopg[binary]==3.2.6
 pywebpush==2.5.0
 cryptography>=42
+redis==5.2.1

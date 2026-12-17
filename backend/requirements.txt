@@ -6,3 +6,4 @@ python-multipart==0.0.20
 python-dotenv==1.0.1
 pywebpush==2.5.0
 cryptography>=42
+redis==5.2.1

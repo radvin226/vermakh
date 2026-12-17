@@ -36,13 +36,13 @@
       <button class="nav-item" data-view="profile">♙ <span>پروفایل من</span></button>
       <button class="nav-item hidden" id="adminNav" data-view="admin">♛ <span>مدیریت</span></button>
     </nav>
-    <div class="sidebar-bottom"><span class="online-dot"></span> آنلاین <small>نسخه 2.3</small></div>
+    <div class="sidebar-bottom"><span class="online-dot"></span> آنلاین <small>نسخه 2.6.1</small></div>
     <button id="logoutBtn" class="logout">خروج از حساب ↗</button>
   </aside>
 
   <aside class="chat-list panel">
     <div class="list-top"><div class="list-title">پیام‌ها</div><button id="newDmBtn" class="icon-btn" title="گفت‌وگوی جدید">＋</button></div>
-    <input id="searchBox" class="search" placeholder="جستجو در چت‌ها و کاربران...">
+    <input id="searchBox" class="search" placeholder="جست‌وجوی چت، کاربر یا بات با نام، @username و شناسه...">
     <div id="chatItems" class="items"></div>
     <div class="list-separator">کاربران</div>
     <div id="userItems" class="items users-list"></div>
@@ -52,8 +52,8 @@
     <header class="conversation-head">
       <button id="mobileBack" class="icon-btn mobile-back" title="بازگشت به فهرست">‹</button>
       <div id="chatAvatar" class="avatar">W</div>
-      <div class="head-meta"><b id="chatTitle">اتاق چت عمومی</b><small id="chatSubtitle">همه کاربران · آنلاین</small></div>
-      <div class="head-actions"><button class="icon-btn" id="groupCallBtn" title="تماس تصویری گروهی">🎥</button><button class="icon-btn" id="voiceCallBtn" title="تماس صوتی">☎</button><button class="icon-btn" id="chatInfoBtn" title="اطلاعات">ⓘ</button></div>
+      <div class="head-meta"><b id="chatTitle">اتاق چت عمومی</b><small id="chatSubtitle">همه کاربران · آنلاین</small><small id="liveBadge" class="live-badge hidden">در حال اتصال مجدد…</small><small id="typingLine" class="typing hidden"></small></div>
+      <div class="head-actions"><button class="icon-btn" id="groupCallBtn" title="تماس تصویری گروهی">🎥</button><button class="icon-btn" id="voiceCallBtn" title="تماس صوتی">☎</button><button class="icon-btn hidden" id="backToChannelBtn" title="بازگشت به کانال">↶</button><button class="icon-btn hidden" id="botCommandsBtn" title="دستورات بات">/</button><button class="icon-btn" id="searchBtn" title="جستجو در گفت‌وگو">⌕</button><button class="icon-btn" id="chatInfoBtn" title="اطلاعات">ⓘ</button></div>
     </header>
     <div id="founderNotice" class="founder-notice hidden">✦ شما در حال چت با بنیان‌گذار برنامه هستید ✦</div>
     <div id="gcInvite" class="gc-invite hidden"></div>
@@ -61,6 +61,7 @@
       <span id="courtStatus">دادگاه آماده است.</span>
       <div id="courtJudgeTools" class="hidden"><button id="courtAssignBtn">تعیین جایگاه‌ها</button><button id="courtTurnBtn">نوبت صحبت</button><button id="courtVerdictBtn">صدور حکم</button></div>
     </div>
+    <div id="pinBar" class="pin-bar hidden"><span id="pinText"></span><button id="pinClear" class="icon-btn hidden" title="برداشتن سنجاق">✕</button></div>
     <section id="messageList" class="messages">
       <div class="empty-state"><div>➤</div><b>به ورماخ‌رسان خوش آمدید</b><span>یک گفت‌وگو را انتخاب کنید.</span></div>
     </section>
@@ -68,8 +69,9 @@
     <form id="composer" class="composer">
       <button type="button" class="icon-btn" id="emojiBtn">☺</button>
       <input id="messageInput" maxlength="4000" placeholder="پیام خود را بنویسید..." autocomplete="off">
-      <button type="button" class="icon-btn" id="attachBtn" title="پیوست (به‌زودی)">⌁</button>
+      <button type="button" class="icon-btn" id="recordBtn" title="پیام صوتی">🎙</button><button type="button" class="icon-btn" id="attachBtn" title="پیوست فایل">⌁</button>
       <button class="send-btn" title="ارسال">➤</button>
+      <input type="file" id="fileInput" class="hidden" accept="image/*,application/pdf,text/plain,application/zip,audio/*,video/mp4,video/webm">
     </form>
   </main>
 
