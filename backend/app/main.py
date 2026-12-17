@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -19,10 +20,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import (
     create_engine, Column, Integer, String, Boolean, DateTime, Text, ForeignKey,
-    UniqueConstraint, JSON, or_
+    UniqueConstraint, JSON, or_, func
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import event as sa_event
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,7 +42,14 @@ elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+if DATABASE_URL.startswith("sqlite"):
+    @sa_event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_conn, _record):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA synchronous=NORMAL")
+        cur.close()
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 Base = declarative_base()
 
 SECRET_KEY = os.getenv("SECRET_KEY", "CHANGE_THIS_LOCAL_DEVELOPMENT_SECRET_BEFORE_DEPLOYING")
@@ -63,6 +72,7 @@ class User(Base):
     warning_count = Column(Integer, default=0, nullable=False)
     muted_until = Column(DateTime(timezone=True), nullable=True)
     banned = Column(Boolean, default=False, nullable=False)
+    last_seen = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class Chat(Base):
@@ -81,16 +91,19 @@ class ChatMember(Base):
     chat_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), nullable=False)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     joined_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    last_read_id = Column(Integer, default=0, nullable=False)
     __table_args__ = (UniqueConstraint("chat_id", "user_id", name="uq_chat_member"),)
 
 class Message(Base):
     __tablename__ = "messages"
     id = Column(Integer, primary_key=True)
     chat_id = Column(Integer, ForeignKey("chats.id", ondelete="CASCADE"), nullable=False, index=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     body = Column(Text, nullable=False)
     reply_to_id = Column(Integer, ForeignKey("messages.id"), nullable=True)
     forwarded_from = Column(String(160), default="")
+    edited_at = Column(DateTime(timezone=True), nullable=True)
+    deleted = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
 class ModerationAction(Base):
@@ -118,6 +131,42 @@ class CourtCase(Base):
     verdict_action = Column(String(20), default="")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    endpoint = Column(String(500), unique=True, nullable=False)
+    p256dh = Column(String(200), nullable=False)
+    auth = Column(String(100), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+# Web Push (VAPID) keys: taken from env, or generated once and stored in .data/.
+VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:admin@wormakh.local")
+def _load_vapid():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    env_pem = os.getenv("VAPID_PRIVATE_PEM", "").replace("\\n", "\n")
+    if env_pem:
+        pem = env_pem.encode()
+    else:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        path = DATA_DIR / "vapid_private.pem"
+        if not path.exists():
+            key = ec.generate_private_key(ec.SECP256R1())
+            path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                               serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()))
+        pem = path.read_bytes()
+    key = serialization.load_pem_private_key(pem, password=None)
+    pub = key.public_key().public_bytes(serialization.Encoding.X962,
+                                        serialization.PublicFormat.UncompressedPoint)
+    return pem.decode(), base64.urlsafe_b64encode(pub).decode().rstrip("=")
+try:
+    VAPID_PRIVATE_PEM, VAPID_PUBLIC_KEY = _load_vapid()
+except Exception as exc:  # push simply stays disabled if key setup fails
+    print("Web Push disabled:", exc)
+    VAPID_PRIVATE_PEM, VAPID_PUBLIC_KEY = "", ""
+
 Base.metadata.create_all(bind=engine)
 
 # Lightweight additive migration for existing SQLite/PostgreSQL installations.
@@ -137,6 +186,18 @@ with engine.begin() as conn:
     }.items():
         if col not in existing_message_cols:
             conn.exec_driver_sql(f"ALTER TABLE messages ADD COLUMN {col} {ddl}")
+    existing_message_cols = {c["name"] for c in sa_inspect(engine).get_columns("messages")}
+    for col, ddl in {
+        "edited_at": "TIMESTAMP NULL",
+        "deleted": "BOOLEAN NOT NULL DEFAULT FALSE",
+    }.items():
+        if col not in existing_message_cols:
+            conn.exec_driver_sql(f"ALTER TABLE messages ADD COLUMN {col} {ddl}")
+    if "last_seen" not in existing_user_cols:
+        conn.exec_driver_sql("ALTER TABLE users ADD COLUMN last_seen TIMESTAMP NULL")
+    existing_member_cols = {c["name"] for c in sa_inspect(engine).get_columns("chat_members")}
+    if "last_read_id" not in existing_member_cols:
+        conn.exec_driver_sql("ALTER TABLE chat_members ADD COLUMN last_read_id INTEGER NOT NULL DEFAULT 0")
 
 def get_db():
     db = SessionLocal()
@@ -204,6 +265,8 @@ def user_payload(user: User) -> dict:
         "settings": user.settings or {}, "is_admin": is_admin(user),
         "warning_count": int(user.warning_count or 0), "muted_until": user.muted_until.isoformat() if user.muted_until else None,
         "banned": bool(user.banned),
+        "online": bool(presence_sockets.get(user.id)),
+        "last_seen": user.last_seen.isoformat() if user.last_seen else None,
         "created_at": user.created_at.isoformat() if user.created_at else None,
     }
 
@@ -225,6 +288,71 @@ def chat_payload(chat: Chat, user_id: int, db: Session) -> dict:
         "members": count, "last_message": last.body[:90] if last else "",
         "last_message_at": last.created_at.isoformat() if last and last.created_at else None,
     }
+
+def message_payload(m, sender, reply=None, read_count=0) -> dict:
+    deleted = bool(m.deleted)
+    if reply is None:
+        reply_preview = ""
+    elif reply.deleted:
+        reply_preview = "پیام حذف شده"
+    else:
+        reply_preview = reply.body[:180]
+    return {
+        "id": m.id, "chat_id": m.chat_id,
+        "body": "" if deleted else m.body,
+        "deleted": deleted,
+        "edited_at": m.edited_at.isoformat() if m.edited_at else None,
+        "reply_to_id": m.reply_to_id,
+        "reply_preview": reply_preview,
+        "forwarded_from": m.forwarded_from or "",
+        "created_at": m.created_at.isoformat() if m.created_at else None,
+        "read_count": int(read_count),
+        "sender": user_payload(sender) if sender else None,
+    }
+
+def message_payloads(db: Session, msgs: list, chat_id: int) -> list:
+    if not msgs:
+        return []
+    users_map = {u.id: u for u in db.query(User).filter(User.id.in_({m.user_id for m in msgs})).all()}
+    reply_ids = {m.reply_to_id for m in msgs if m.reply_to_id}
+    replies = {r.id: r for r in db.query(Message).filter(Message.id.in_(reply_ids)).all()} if reply_ids else {}
+    reads = [(r.user_id, r.last_read_id or 0) for r in db.query(ChatMember).filter_by(chat_id=chat_id).all()]
+    out = []
+    for m in msgs:
+        seen_by = sum(1 for uid, last in reads if uid != m.user_id and last >= m.id)
+        out.append(message_payload(m, users_map.get(m.user_id), replies.get(m.reply_to_id), seen_by))
+    return out
+
+def chats_payload(chats: list, user_id: int, db: Session) -> list:
+    if not chats:
+        return []
+    ids = [c.id for c in chats]
+    counts = dict(db.query(ChatMember.chat_id, func.count(ChatMember.id))
+                  .filter(ChatMember.chat_id.in_(ids)).group_by(ChatMember.chat_id).all())
+    last_ids = dict(db.query(Message.chat_id, func.max(Message.id))
+                    .filter(Message.chat_id.in_(ids)).group_by(Message.chat_id).all())
+    last_msgs = {m.id: m for m in db.query(Message).filter(Message.id.in_(list(last_ids.values()))).all()} if last_ids else {}
+    dm_ids = [c.id for c in chats if c.kind == "direct"]
+    dm_names = {}
+    if dm_ids:
+        rows = (db.query(ChatMember.chat_id, User).join(User, User.id == ChatMember.user_id)
+                .filter(ChatMember.chat_id.in_(dm_ids), ChatMember.user_id != user_id).all())
+        for cid, other in rows:
+            dm_names[cid] = other.display_name or other.username
+    result = []
+    for c in chats:
+        last = last_msgs.get(last_ids.get(c.id))
+        if last is None:
+            last_text, last_at = "", None
+        else:
+            last_text = "این پیام حذف شد" if last.deleted else last.body[:90]
+            last_at = last.created_at.isoformat() if last.created_at else None
+        result.append({
+            "id": c.id, "name": dm_names.get(c.id, c.name) if c.kind == "direct" else c.name,
+            "original_name": c.name, "description": c.description or "", "kind": c.kind,
+            "members": counts.get(c.id, 0), "last_message": last_text, "last_message_at": last_at,
+        })
+    return result
 
 def add_member(db: Session, chat_id: int, user_id: int):
     exists = db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user_id).first()
@@ -333,7 +461,7 @@ class CourtVerdictIn(BaseModel):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "WORMAKH RASAN", "version": "2.2.0"}
+    return {"ok": True, "service": "WORMAKH RASAN", "version": "2.3.0"}
 
 @app.post("/api/auth/login")
 def login(data: LoginIn, db: Session = Depends(get_db)):
@@ -417,7 +545,7 @@ def list_chats(user: User = Depends(get_current_user), db: Session = Depends(get
     memberships = db.query(ChatMember).filter_by(user_id=user.id).all()
     ids = [m.chat_id for m in memberships]
     chats = db.query(Chat).filter(Chat.id.in_(ids)).order_by(Chat.id.asc()).all() if ids else []
-    return [chat_payload(c, user.id, db) for c in chats]
+    return chats_payload(chats, user.id, db)
 
 @app.post("/api/dm/{username}")
 def open_dm(username: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -479,17 +607,82 @@ def get_messages(chat_id: int, before_id: Optional[int] = None, limit: int = 60,
     if before_id:
         q = q.filter(Message.id < before_id)
     msgs = q.order_by(Message.id.desc()).limit(max(1, min(limit, 100))).all()
-    result = []
-    for m in reversed(msgs):
-        sender = db.get(User, m.user_id)
-        reply = db.get(Message, m.reply_to_id) if m.reply_to_id else None
-        result.append({"id": m.id, "chat_id": m.chat_id, "body": m.body,
-                       "reply_to_id": m.reply_to_id,
-                       "reply_preview": reply.body[:180] if reply else "",
-                       "forwarded_from": m.forwarded_from or "",
-                       "created_at": m.created_at.isoformat() if m.created_at else None,
-                       "sender": user_payload(sender) if sender else None})
-    return result
+    return message_payloads(db, list(reversed(msgs)), chat_id)
+
+class MessageEditIn(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+
+class PushKeysIn(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=500)
+    keys: dict
+
+class PushEndpointIn(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=500)
+
+@app.patch("/api/messages/{message_id}")
+async def edit_message(message_id: int, data: MessageEditIn, user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    msg = db.get(Message, message_id)
+    if not msg or msg.deleted:
+        raise HTTPException(status_code=404, detail="پیام پیدا نشد.")
+    if msg.user_id != user.id:
+        raise HTTPException(status_code=403, detail="فقط نویسنده پیام می‌تواند آن را ویرایش کند.")
+    new_body = data.body.strip()
+    if not new_body:
+        raise HTTPException(status_code=400, detail="متن پیام خالی است.")
+    msg.body = new_body
+    msg.edited_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(msg)
+    payload = message_payload(msg, user, db.get(Message, msg.reply_to_id) if msg.reply_to_id else None)
+    await broadcast_chat(msg.chat_id, {"type": "message_edited", "message": payload})
+    return payload
+
+@app.delete("/api/messages/{message_id}")
+async def delete_message(message_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    msg = db.get(Message, message_id)
+    if not msg or msg.deleted:
+        raise HTTPException(status_code=404, detail="پیام پیدا نشد.")
+    if msg.user_id != user.id and not is_admin(user):
+        raise HTTPException(status_code=403, detail="فقط نویسنده یا مدیر می‌تواند پیام را حذف کند.")
+    msg.deleted = True
+    msg.body = ""
+    db.commit()
+    db.refresh(msg)
+    sender = db.get(User, msg.user_id)
+    payload = message_payload(msg, sender, None)
+    await broadcast_chat(msg.chat_id, {"type": "message_deleted", "message": payload})
+    return payload
+
+@app.get("/api/presence")
+def presence_list(user: User = Depends(get_current_user)):
+    return {"online": [uid for uid, socks in presence_sockets.items() if socks]}
+
+@app.get("/api/push/public-key")
+def push_public_key(user: User = Depends(get_current_user)):
+    if not VAPID_PUBLIC_KEY:
+        raise HTTPException(status_code=503, detail="اعلان Push روی این سرور فعال نیست.")
+    return {"key": VAPID_PUBLIC_KEY}
+
+@app.post("/api/push/subscribe")
+def push_subscribe(data: PushKeysIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p256dh = str(data.keys.get("p256dh", ""))
+    auth = str(data.keys.get("auth", ""))
+    if not p256dh or not auth:
+        raise HTTPException(status_code=400, detail="اطلاعات اشتراک Push ناقص است.")
+    row = db.query(PushSubscription).filter_by(endpoint=data.endpoint).first()
+    if row:
+        row.user_id, row.p256dh, row.auth = user.id, p256dh, auth
+    else:
+        db.add(PushSubscription(user_id=user.id, endpoint=data.endpoint, p256dh=p256dh, auth=auth))
+    db.commit()
+    return {"ok": True}
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe(data: PushEndpointIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    db.query(PushSubscription).filter_by(endpoint=data.endpoint, user_id=user.id).delete()
+    db.commit()
+    return {"ok": True}
 
 @app.get("/api/admin/users")
 def admin_users(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -688,10 +881,21 @@ async def chat_ws(websocket: WebSocket, chat_id: int, token: str):
                 await websocket.send_json({"type":"error","message":"این حساب با حکم دادگاه مسدود شده است."})
                 await websocket.close(code=1008)
                 break
+            if data.get("type") == "read":
+                mid = str(data.get("message_id") or "")
+                member_row = db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user.id).first()
+                if mid.isdigit() and member_row:
+                    latest = db.query(func.max(Message.id)).filter(Message.chat_id == chat_id).scalar() or 0
+                    upto = min(int(mid), latest)
+                    if upto > (member_row.last_read_id or 0):
+                        member_row.last_read_id = upto
+                        db.commit()
+                        await broadcast_chat(chat_id, {"type": "read_update", "chat_id": chat_id,
+                                                       "user_id": user.id, "last_read_id": upto})
+                continue
             body = str(data.get("body", "")).strip()
             if not body:
                 continue
-            db.refresh(user)
             now = datetime.now(timezone.utc)
             if user.muted_until:
                 muted_until = user.muted_until
@@ -750,14 +954,9 @@ async def chat_ws(websocket: WebSocket, chat_id: int, token: str):
             db.add(msg)
             db.commit()
             db.refresh(msg)
-            payload = {"type": "message", "message": {
-                "id": msg.id, "chat_id": chat_id, "body": msg.body,
-                "reply_to_id": msg.reply_to_id,
-                "reply_preview": (db.get(Message, msg.reply_to_id).body[:180] if msg.reply_to_id and db.get(Message, msg.reply_to_id) else ""),
-                "forwarded_from": msg.forwarded_from or "",
-                "created_at": msg.created_at.isoformat() if msg.created_at else None,
-                "sender": user_payload(user)
-            }}
+            reply_obj = db.get(Message, msg.reply_to_id) if msg.reply_to_id else None
+            member_total = db.query(ChatMember).filter_by(chat_id=chat_id).count()
+            payload = {"type": "message", "message": message_payload(msg, user, reply_obj, 0)}
             await broadcast_chat(chat_id, payload)
             for member_row in db.query(ChatMember).filter_by(chat_id=chat_id).all():
                 if member_row.user_id != user.id:
@@ -766,6 +965,9 @@ async def chat_ws(websocket: WebSocket, chat_id: int, token: str):
                         "chat_name":chat.name, "sender":user.display_name,
                         "body":body[:180]
                     })
+                    asyncio.create_task(push_to_user(member_row.user_id, {
+                        "title": chat.name, "body": f"پیام جدید از {user.display_name}",
+                        "tag": f"chat-{chat_id}", "url": "/"}))
     except WebSocketDisconnect:
         pass
     finally:
@@ -850,6 +1052,8 @@ async def presence_ws(websocket: WebSocket, token: str):
         await websocket.accept()
         presence_sockets.setdefault(user.id, set()).add(websocket)
         await websocket.send_json({"type": "presence_ready", "user_id": user.id})
+        await websocket.send_json({"type": "presence_snapshot", "online": [uid for uid, socks in presence_sockets.items() if socks]})
+        await broadcast_presence(user.id, True)
         while True:
             data = await websocket.receive_json()
             event = data.get("type")
@@ -884,6 +1088,7 @@ async def presence_ws(websocket: WebSocket, token: str):
                     "type": "incoming_call", "call_id": call_id,
                     "caller": user_payload(user), "video": bool(data.get("video")) ,
                 })
+                asyncio.create_task(push_to_user(target_id, {"title": "تماس ورودی", "body": f"{user.display_name} با شما تماس می‌گیرد.", "tag": "call", "url": "/"}))
                 await websocket.send_json({"type": "call_ringing", "call_id": call_id,
                                            "callee": user_payload(target), "video": bool(data.get("video"))})
             elif event == "call_response":
@@ -928,6 +1133,9 @@ async def presence_ws(websocket: WebSocket, token: str):
             presence_sockets.get(user.id, set()).discard(websocket)
             if not presence_sockets.get(user.id):
                 presence_sockets.pop(user.id, None)
+                user.last_seen = datetime.now(timezone.utc)
+                db.commit()
+                await broadcast_presence(user.id, False, user.last_seen)
                 # End pending/active calls if this user has no remaining signed-in tabs.
                 for call_id, call in list(pending_calls.items()):
                     if user.id in (call.get("caller_id"), call.get("callee_id")):
@@ -989,6 +1197,139 @@ async def call_media_ws(websocket: WebSocket, call_id: str, token: str):
                     pass
         else:
             call_media_sockets.pop(call_id, None)
+        db.close()
+
+async def broadcast_presence(user_id: int, online: bool, last_seen=None):
+    payload = {"type": "presence", "user_id": user_id, "online": online,
+               "last_seen": last_seen.isoformat() if last_seen else None}
+    for socks in list(presence_sockets.values()):
+        for ws in list(socks):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                pass
+
+def _send_webpush(targets: list, payload_json: str) -> list:
+    """Blocking: runs in a worker thread. Returns endpoints that are gone for good."""
+    try:
+        from pywebpush import webpush, WebPushException
+        from py_vapid import Vapid
+    except Exception:
+        return []
+    if not VAPID_PRIVATE_PEM:
+        return []
+    vapid = Vapid.from_pem(VAPID_PRIVATE_PEM.encode())
+    dead = []
+    for endpoint, p256dh, auth in targets:
+        try:
+            webpush(subscription_info={"endpoint": endpoint, "keys": {"p256dh": p256dh, "auth": auth}},
+                    data=payload_json, vapid_private_key=vapid,
+                    vapid_claims={"sub": VAPID_SUBJECT}, ttl=3600)
+        except WebPushException as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in (404, 410):
+                dead.append(endpoint)
+        except Exception:
+            pass
+    return dead
+
+async def push_to_user(user_id: int, payload: dict):
+    """Web Push for users with no open app window (the browser/app is closed)."""
+    if presence_sockets.get(user_id):
+        return  # app is open: the live websocket already notifies this user
+    db = SessionLocal()
+    try:
+        targets = [(s.endpoint, s.p256dh, s.auth)
+                   for s in db.query(PushSubscription).filter_by(user_id=user_id).all()]
+    finally:
+        db.close()
+    if not targets:
+        return
+    dead = await asyncio.to_thread(_send_webpush, targets, json.dumps(payload))
+    if dead:
+        db = SessionLocal()
+        try:
+            db.query(PushSubscription).filter(PushSubscription.endpoint.in_(dead)).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
+
+group_calls: dict[int, dict[int, dict]] = {}
+MAX_GROUP_CALL = int(os.getenv("MAX_GROUP_CALL", "8"))
+
+@app.websocket("/ws/group-call/{chat_id}")
+async def group_call_ws(websocket: WebSocket, chat_id: int, token: str):
+    """Group video call signalling: the server only relays WebRTC offers/answers/candidates (mesh)."""
+    db = SessionLocal()
+    user = None
+    joined = False
+    try:
+        try:
+            user = get_user_from_token(token, db)
+            chat = db.get(Chat, chat_id)
+            member = db.query(ChatMember).filter_by(chat_id=chat_id, user_id=user.id).first()
+            if not chat or not member or user.banned or chat.kind == "channel":
+                await websocket.close(code=1008)
+                return
+        except Exception:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        room = group_calls.setdefault(chat_id, {})
+        if user.id not in room and len(room) >= MAX_GROUP_CALL:
+            await websocket.send_json({"type": "error", "message": "ظرفیت این تماس گروهی پر است."})
+            await websocket.close(code=1000)
+            return
+        was_empty = not room
+        peer = user_payload(user)
+        await websocket.send_json({"type": "room", "peers": [info["peer"] for uid, info in room.items() if uid != user.id]})
+        room[user.id] = {"ws": websocket, "peer": peer}
+        joined = True
+        for uid, info in list(room.items()):
+            if uid != user.id:
+                try:
+                    await info["ws"].send_json({"type": "peer_joined", "peer": peer})
+                except Exception:
+                    pass
+        if was_empty:
+            chat_name, by = chat.name, user.display_name
+            for m in db.query(ChatMember).filter_by(chat_id=chat_id).all():
+                if m.user_id != user.id:
+                    asyncio.create_task(send_user_event(m.user_id, {
+                        "type": "group_call_invite", "chat_id": chat_id, "chat_name": chat_name, "by": by}))
+                    asyncio.create_task(push_to_user(m.user_id, {
+                        "title": chat_name, "body": f"{by} تماس تصویری گروهی را شروع کرد.",
+                        "tag": f"gc-{chat_id}", "url": "/"}))
+        while True:
+            data = await websocket.receive_json()
+            kind = data.get("type")
+            if kind == "signal":
+                try:
+                    target = int(data.get("target"))
+                except (TypeError, ValueError):
+                    continue
+                info = room.get(target)
+                if info:
+                    try:
+                        await info["ws"].send_json({"type": "signal", "from": user.id, "signal": data.get("signal")})
+                    except Exception:
+                        pass
+            elif kind == "leave":
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if joined and user:
+            room = group_calls.get(chat_id, {})
+            if room.get(user.id, {}).get("ws") is websocket:
+                room.pop(user.id, None)
+            for info in list(room.values()):
+                try:
+                    await info["ws"].send_json({"type": "peer_left", "peer_id": user.id})
+                except Exception:
+                    pass
+            if not room:
+                group_calls.pop(chat_id, None)
         db.close()
 
 @app.get("/")

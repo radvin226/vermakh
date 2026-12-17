@@ -36,7 +36,7 @@
       <button class="nav-item" data-view="profile">♙ <span>پروفایل من</span></button>
       <button class="nav-item hidden" id="adminNav" data-view="admin">♛ <span>مدیریت</span></button>
     </nav>
-    <div class="sidebar-bottom"><span class="online-dot"></span> آنلاین <small>نسخه 2.2</small></div>
+    <div class="sidebar-bottom"><span class="online-dot"></span> آنلاین <small>نسخه 2.3</small></div>
     <button id="logoutBtn" class="logout">خروج از حساب ↗</button>
   </aside>
 
@@ -53,9 +53,10 @@
       <button id="mobileBack" class="icon-btn mobile-back" title="بازگشت به فهرست">‹</button>
       <div id="chatAvatar" class="avatar">W</div>
       <div class="head-meta"><b id="chatTitle">اتاق چت عمومی</b><small id="chatSubtitle">همه کاربران · آنلاین</small></div>
-      <div class="head-actions"><button class="icon-btn" id="voiceCallBtn" title="تماس صوتی">☎</button><button class="icon-btn" id="chatInfoBtn" title="اطلاعات">ⓘ</button></div>
+      <div class="head-actions"><button class="icon-btn" id="groupCallBtn" title="تماس تصویری گروهی">🎥</button><button class="icon-btn" id="voiceCallBtn" title="تماس صوتی">☎</button><button class="icon-btn" id="chatInfoBtn" title="اطلاعات">ⓘ</button></div>
     </header>
     <div id="founderNotice" class="founder-notice hidden">✦ شما در حال چت با بنیان‌گذار برنامه هستید ✦</div>
+    <div id="gcInvite" class="gc-invite hidden"></div>
     <div id="courtTools" class="court-tools hidden">
       <span id="courtStatus">دادگاه آماده است.</span>
       <div id="courtJudgeTools" class="hidden"><button id="courtAssignBtn">تعیین جایگاه‌ها</button><button id="courtTurnBtn">نوبت صحبت</button><button id="courtVerdictBtn">صدور حکم</button></div>
@@ -90,6 +91,7 @@
   </aside>
 </div>
 
+<div id="groupCall" class="group-call hidden"><div class="gc-head"><b id="gcTitle">تماس تصویری گروهی</b><span id="gcCount"></span></div><div id="gcGrid" class="gc-grid"></div><div class="gc-controls"><button id="gcMic">میکروفون: روشن</button><button id="gcCam">دوربین: روشن</button><button id="gcLeave" class="danger">خروج از تماس</button></div></div>
 <div id="modalBackdrop" class="modal-backdrop hidden"><div class="modal panel"><button id="closeModal" class="modal-close">×</button><div id="modalContent"></div></div></div>
 <script src="/config.js"></script><script src="/app.js"></script>
 </body></html>

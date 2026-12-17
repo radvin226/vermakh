@@ -7,6 +7,10 @@ let voiceSocket = null, localStream = null, peers = new Map(), voiceRoomId = nul
 let presenceSocket = null, presenceReadyPromise = null;
 let currentCall = null, callMediaSocket = null, callLocalStream = null, callPeerConnection = null;
 let pendingIceCandidates = [], callTimeout = null, replyTarget = null, courtData = null;
+let latestMsgId = 0, lastReadSent = 0, onlineIds = new Set();
+const messageCache = new Map();
+let gcSocket = null, gcStream = null, gcChatId = null;
+const gcPeers = new Map(), gcInfo = new Map();
 
 function notifyUser(title,body){
   if(me?.settings?.notifications===false)return;
@@ -37,6 +41,7 @@ async function startApp(){
     $("adminNav").classList.toggle("hidden",!isAdmin());
     await refreshData();
     connectPresence().catch(()=>toast("اتصال اعلان و تماس برقرار نشد."));
+    if("Notification" in window && Notification.permission==="granted")enablePush().catch(()=>{});
     const general=chats.find(c=>c.kind==="group"&&c.original_name==="اتاق چت عمومی")||chats[0];
     if(general) await selectChat(general.id);
     renderSelf();
@@ -59,7 +64,9 @@ function renderUsers(){
   const target=$("userItems");target.innerHTML="";
   users.filter(u=>u.id!==me?.id).forEach(user=>{
     const row=document.createElement("div");row.className="user-row";row.tabIndex=0;row.setAttribute("role","button");
-    row.innerHTML=`${avatarHtml(user)}<div class="row-main"><b>${escapeHtml(user.display_name)} ${verified(user)}</b><small>${escapeHtml(user.tag||"کاربر ورماخ‌رسان")}</small></div><button class="call-user-btn" title="تماس صوتی با ${escapeHtml(user.display_name)}" aria-label="تماس صوتی">☎</button>`;
+    const online=onlineIds.has(user.id);
+    const status=online?"آنلاین":(user.last_seen?`آخرین بازدید ${formatSeen(user.last_seen)}`:(user.tag||"کاربر ورماخ‌رسان"));
+    row.innerHTML=`<div class="avatar-wrap">${avatarHtml(user)}<span class="status-dot${online?" on":""}"></span></div><div class="row-main"><b>${escapeHtml(user.display_name)} ${verified(user)}</b><small>${escapeHtml(status)}</small></div><button class="call-user-btn" title="تماس با ${escapeHtml(user.display_name)}" aria-label="تماس صوتی">☎</button>`;
     row.onclick=()=>openDm(user.username);
     row.onkeydown=e=>{if(e.key==="Enter")openDm(user.username)};
     row.querySelector(".call-user-btn").onclick=e=>{e.stopPropagation();chooseCallMode(user)};
@@ -72,42 +79,120 @@ function renderSelf(){
   $("detailTag").textContent=me.tag||"کاربر ورماخ‌رسان";
   $("detailBio").textContent=me.bio||"هنوز بیوگرافی ثبت نشده است.";
 }
+function directPeer(chat){return users.find(u=>u.display_name===chat.name||u.username===chat.name)}
+function kindLabel(kind){return kind==="channel"?"کانال":kind==="direct"?"گفت‌وگوی خصوصی":kind==="court"?"دادگاه":"گروه"}
+function formatSeen(iso){
+  const d=new Date(iso);
+  if(Number.isNaN(d.getTime()))return "";
+  if(Date.now()-d<60000)return "هم‌اکنون";
+  return d.toLocaleString("fa-IR",{hour:"2-digit",minute:"2-digit",day:"numeric",month:"short"});
+}
+function presenceText(user){
+  if(onlineIds.has(user.id))return "آنلاین";
+  return user.last_seen?`آخرین بازدید ${formatSeen(user.last_seen)}`:"آفلاین";
+}
+function renderSubtitle(){
+  const chat=activeChat;if(!chat)return;
+  const sub=$("chatSubtitle");
+  if(chat.kind==="direct"){const other=directPeer(chat);sub.textContent=other?presenceText(other):"گفت‌وگوی خصوصی";return}
+  sub.textContent=chat.original_name==="اتاق چت عمومی"?`${chat.members} عضو · اتاق ویس‌کال همیشه در دسترس`:`${chat.members} عضو · ${kindLabel(chat.kind)}`;
+}
 async function selectChat(id){
   const chat=chats.find(c=>c.id===id)||await api("/api/chats").then(a=>a.find(c=>c.id===id));
   if(!chat)return;
   activeChat=chat;selectedUser=null;
   document.querySelector(".app").classList.add("chat-open");
-  const other=chat.kind==="direct"?users.find(u=>u.display_name===chat.name||u.username===chat.name):null;
+  const other=chat.kind==="direct"?directPeer(chat):null;
   $("chatTitle").innerHTML=chat.kind==="direct"&&other?`${escapeHtml(chat.name)} ${verified(other)}`:escapeHtml(chat.name);
-  $("chatSubtitle").textContent=chat.original_name==="اتاق چت عمومی"?`${chat.members} عضو · اتاق ویس‌کال همیشه در دسترس`: `${chat.members} عضو · ${chat.kind==="channel"?"کانال":chat.kind==="direct"?"گفت‌وگوی خصوصی":chat.kind==="court"?"دادگاه":"گروه"}`;
+  renderSubtitle();
   $("courtTools").classList.toggle("hidden",chat.kind!=="court");
   if(chat.kind==="court") loadCourtTools(chat.id);
+  $("groupCallBtn").classList.toggle("hidden",chat.kind==="channel");
   $("chatAvatar").textContent=chat.kind==="channel"?"◈":chat.kind==="direct"?"◉":"♧";
   $("founderNotice").classList.toggle("hidden",!(other?.username==="Radvin"));
-  $("messageList").innerHTML="";
+  $("messageList").innerHTML="";messageCache.clear();latestMsgId=0;lastReadSent=0;
   const msgs=await api(`/api/chats/${id}/messages`);
-  msgs.forEach(addMessage);
+  const frag=document.createDocumentFragment();
+  for(const m of msgs){messageCache.set(m.id,m);latestMsgId=Math.max(latestMsgId,m.id);frag.appendChild(buildMessage(m))}
+  $("messageList").appendChild(frag);
   $("messageList").scrollTop=$("messageList").scrollHeight;
   renderChats();connectChatSocket(id);
 }
-function addMessage(msg){
+function buildMessage(msg){
   const sender=msg.sender||{};const mine=sender.id===me?.id;
-  const node=document.createElement("div");node.className="message"+(mine?" mine":"");
+  const node=document.createElement("div");
+  node.className="message"+(mine?" mine":"")+(msg.deleted?" deleted":"");
+  node.dataset.id=msg.id;
   const time=msg.created_at?new Date(msg.created_at).toLocaleTimeString("fa-IR",{hour:"2-digit",minute:"2-digit"}):"";
+  if(msg.deleted){
+    node.innerHTML=`<div class="sender">${escapeHtml(sender.display_name||sender.username||"کاربر")}</div><div class="message-body muted-body">این پیام حذف شد.</div><div class="time">${time}</div>`;
+    return node;
+  }
   const reply=msg.reply_preview?`<div class="reply-preview">↪ ${escapeHtml(msg.reply_preview)}</div>`:"";
   const forwarded=msg.forwarded_from?`<div class="forwarded-label">↗ فوروارد شده از ${escapeHtml(msg.forwarded_from)}</div>`:"";
-  node.innerHTML=`<div class="sender">${escapeHtml(sender.display_name||sender.username||"کاربر")} ${verified(sender)}</div>${forwarded}${reply}<div class="message-body">${escapeHtml(msg.body)}</div><div class="message-tools"><button data-reply="${msg.id}">پاسخ</button><button data-forward="${msg.id}">فوروارد</button></div><div class="time">${time}</div>`;
+  const edited=msg.edited_at?`<span class="edited-tag">ویرایش‌شده</span>`:"";
+  const ticks=mine?`<span class="ticks${msg.read_count>0?" seen":""}" title="${msg.read_count>0?"خوانده شد":"ارسال شد"}">${msg.read_count>0?"✓✓":"✓"}</span>`:"";
+  const ownTools=mine?`<button data-edit="${msg.id}">ویرایش</button><button data-delete="${msg.id}">حذف</button>`:(isAdmin()?`<button data-delete="${msg.id}">حذف</button>`:"");
+  node.innerHTML=`<div class="sender">${escapeHtml(sender.display_name||sender.username||"کاربر")} ${verified(sender)}</div>${forwarded}${reply}<div class="message-body">${escapeHtml(msg.body)}</div><div class="message-tools"><button data-reply="${msg.id}">پاسخ</button><button data-forward="${msg.id}">فوروارد</button>${ownTools}</div><div class="time">${time} ${edited} ${ticks}</div>`;
   node.querySelector("[data-reply]").onclick=()=>{replyTarget={id:msg.id,body:msg.body};$("replyBar").classList.remove("hidden");$("replyText").textContent=msg.body.slice(0,120);$("messageInput").focus()};
   node.querySelector("[data-forward]").onclick=()=>forwardMessage(msg);
-  $("messageList").appendChild(node);$("messageList").scrollTop=$("messageList").scrollHeight;
+  const ed=node.querySelector("[data-edit]");if(ed)ed.onclick=()=>editMessageModal(msg);
+  const del=node.querySelector("[data-delete]");if(del)del.onclick=()=>deleteMessage(msg);
+  return node;
+}
+function addMessage(msg){
+  messageCache.set(msg.id,msg);latestMsgId=Math.max(latestMsgId,msg.id);
+  const list=$("messageList");
+  const nearBottom=list.scrollHeight-list.scrollTop-list.clientHeight<140;
+  list.appendChild(buildMessage(msg));
+  if(nearBottom||msg.sender?.id===me?.id)list.scrollTop=list.scrollHeight;
+  markRead();
+}
+function applyMessageUpdate(msg){
+  messageCache.set(msg.id,msg);
+  const old=$("messageList").querySelector(`.message[data-id="${msg.id}"]`);
+  if(old)old.replaceWith(buildMessage(msg));
+}
+function markSeenUpTo(lastId){
+  document.querySelectorAll(".message.mine").forEach(node=>{
+    if(Number(node.dataset.id)<=lastId){
+      const t=node.querySelector(".ticks");
+      if(t&&!t.classList.contains("seen")){t.classList.add("seen");t.textContent="✓✓";t.title="خوانده شد"}
+    }
+  });
+}
+function markRead(){
+  if(!activeChat||!chatSocket||chatSocket.readyState!==WebSocket.OPEN||document.hidden)return;
+  if(!latestMsgId||latestMsgId<=lastReadSent)return;
+  lastReadSent=latestMsgId;
+  chatSocket.send(JSON.stringify({type:"read",message_id:latestMsgId}));
+}
+function editMessageModal(msg){
+  const current=messageCache.get(msg.id)||msg;
+  openModal(`<h2>ویرایش پیام</h2><textarea id="editBody" maxlength="4000">${escapeHtml(current.body)}</textarea><button class="primary wide" id="saveEdit">ذخیره</button>`,()=>{
+    $("saveEdit").onclick=async()=>{try{const updated=await api(`/api/messages/${msg.id}`,{method:"PATCH",body:JSON.stringify({body:$("editBody").value})});closeModal();applyMessageUpdate(updated)}catch(e){toast(e.message)}};
+  });
+}
+async function deleteMessage(msg){
+  if(!confirm("این پیام حذف شود؟"))return;
+  try{const updated=await api(`/api/messages/${msg.id}`,{method:"DELETE"});applyMessageUpdate(updated)}catch(e){toast(e.message)}
 }
 function connectChatSocket(id){
   if(chatSocket){chatSocket.onclose=null;chatSocket.close()}
-  chatSocket=new WebSocket(`${wsBase()}/ws/chat/${id}?token=${encodeURIComponent(token)}`);
-  chatSocket.onmessage=e=>{const data=JSON.parse(e.data);if(data.type==="message"){addMessage(data.message);if(data.message.sender?.id!==me?.id)notifyUser("پیام جدید",`${data.message.sender?.display_name||"کاربر"}: ${data.message.body}`)}if(data.type==="error"||data.type==="moderation")toast(data.message);if(data.type==="court_verdict")toast("حکم دادگاه صادر شد: "+data.verdict)};
-  chatSocket.onclose=()=>{};
-  chatSocket.onerror=()=>toast("اتصال زنده قطع شد؛ صفحه را تازه‌سازی کنید.");
+  const ws=new WebSocket(`${wsBase()}/ws/chat/${id}?token=${encodeURIComponent(token)}`);
+  chatSocket=ws;
+  ws.onopen=()=>markRead();
+  ws.onmessage=e=>{
+    const data=JSON.parse(e.data);
+    if(data.type==="message"){addMessage(data.message);if(data.message.sender?.id!==me?.id)notifyUser("پیام جدید",`${data.message.sender?.display_name||"کاربر"}: ${data.message.body}`)}
+    else if(data.type==="message_edited"||data.type==="message_deleted")applyMessageUpdate(data.message);
+    else if(data.type==="read_update"){if(data.user_id!==me?.id)markSeenUpTo(data.last_read_id)}
+    else if(data.type==="error"||data.type==="moderation")toast(data.message);
+    else if(data.type==="court_verdict")toast("حکم دادگاه صادر شد: "+data.verdict);
+  };
+  ws.onerror=()=>toast("اتصال زنده قطع شد؛ صفحه را تازه‌سازی کنید.");
 }
+
 async function openDm(username){
   try{const c=await api(`/api/dm/${encodeURIComponent(username)}`,{method:"POST"});await refreshData();await selectChat(c.id)}
   catch(e){toast(e.message)}
@@ -221,7 +306,7 @@ function settingsModal(){
   const s=me.settings||{};
   openModal(`<h2>تنظیمات</h2><label>پوسته برنامه</label><select id="theme"><option value="dark">تاریک</option><option value="light">روشن (آزمایشی)</option></select><label>حریم خصوصی</label><select id="privacy"><option value="everyone">همه کاربران</option><option value="contacts">فقط مخاطبان</option><option value="nobody">هیچ‌کس</option></select><label><input id="notify" type="checkbox" style="width:auto"> دریافت اعلان‌ها</label><button class="primary wide" id="saveSettings">ذخیره تنظیمات</button><hr style="border-color:#173653;margin:20px 0"><h2>تغییر رمز عبور</h2><label>رمز فعلی</label><input type="password" id="oldPass"><label>رمز جدید (حداقل ۸ کاراکتر)</label><input type="password" id="newPass"><button class="primary wide" id="changePass">تغییر رمز</button>`,()=>{
     $("theme").value=s.theme||"dark";$("privacy").value=s.privacy||"everyone";$("notify").checked=s.notifications!==false;
-    $("saveSettings").onclick=async()=>{try{if($("notify").checked&&"Notification" in window&&Notification.permission==="default")await Notification.requestPermission();me=await api("/api/profile",{method:"PATCH",body:JSON.stringify({settings:{theme:$("theme").value,privacy:$("privacy").value,notifications:$("notify").checked}})});closeModal();toast("تنظیمات ذخیره شد.")}catch(e){toast(e.message)}};
+    $("saveSettings").onclick=async()=>{try{if($("notify").checked&&"Notification" in window&&Notification.permission==="default")await Notification.requestPermission();me=await api("/api/profile",{method:"PATCH",body:JSON.stringify({settings:{theme:$("theme").value,privacy:$("privacy").value,notifications:$("notify").checked}})});if($("notify").checked)enablePush().catch(()=>{});closeModal();toast("تنظیمات ذخیره شد.")}catch(e){toast(e.message)}};
     $("changePass").onclick=async()=>{try{await api("/api/auth/change-password",{method:"POST",body:JSON.stringify({old_password:$("oldPass").value,new_password:$("newPass").value})});toast("رمز عبور تغییر کرد.")}catch(e){toast(e.message)}};
   });
 }
@@ -331,6 +416,13 @@ function sendPresence(payload){
   else toast("اتصال اعلان‌ها برقرار نیست؛ دوباره تلاش کنید.");
 }
 function handlePresenceEvent(data){
+  if(data.type==="presence_snapshot"){onlineIds=new Set(data.online||[]);renderUsers();renderSubtitle();return}
+  if(data.type==="presence"){
+    if(data.online)onlineIds.add(data.user_id);else onlineIds.delete(data.user_id);
+    const u=users.find(x=>x.id===data.user_id);if(u&&data.last_seen)u.last_seen=data.last_seen;
+    renderUsers();renderSubtitle();return;
+  }
+  if(data.type==="group_call_invite"){showGroupInvite(data);return}
   if(data.type==="new_message_notification"){
     if(activeChat?.id!==data.chat_id)notifyUser(data.chat_name||"پیام جدید",`${data.sender}: ${data.body}`);
     return;
@@ -475,3 +567,110 @@ function finishDirectCall(notify=false,message=""){
 
 if("serviceWorker" in navigator && location.protocol.startsWith("http")){navigator.serviceWorker.register("/sw.js").catch(()=>{});}
 startApp();
+// ---- Group video call: full mesh WebRTC, signalled through /ws/group-call/{chat_id} ----
+function gcTile(id,name,stream,mine){
+  let el=document.getElementById("gc-"+id);
+  if(!el){
+    el=document.createElement("div");el.id="gc-"+id;el.className="gc-tile";
+    el.innerHTML=`<video autoplay playsinline${mine?" muted":""}></video><span class="gc-name"></span>`;
+    $("gcGrid").appendChild(el);
+  }
+  el.querySelector(".gc-name").textContent=name;
+  const v=el.querySelector("video");
+  if(stream&&v.srcObject!==stream)v.srcObject=stream;
+  $("gcCount").textContent=`${$("gcGrid").children.length} نفر`;
+}
+function gcRemoveTile(id){document.getElementById("gc-"+id)?.remove();$("gcCount").textContent=`${$("gcGrid").children.length} نفر`}
+async function joinGroupCall(chatId){
+  if(gcSocket){toast("شما هم‌اکنون در تماس تصویری گروهی هستید.");return}
+  if(currentCall||voiceSocket){toast("ابتدا تماس فعلی را پایان دهید.");return}
+  try{gcStream=await navigator.mediaDevices.getUserMedia({audio:true,video:true})}
+  catch(e){toast("برای تماس تصویری باید اجازه میکروفون و دوربین بدهید.");return}
+  gcChatId=chatId;
+  const chat=chats.find(c=>c.id===chatId);
+  $("gcTitle").textContent=`تماس تصویری گروهی · ${chat?.name||""}`;
+  $("gcGrid").innerHTML="";
+  $("groupCall").classList.remove("hidden");
+  $("gcMic").textContent="میکروفون: روشن";$("gcCam").textContent="دوربین: روشن";
+  gcTile(me.id,me.display_name||me.username,gcStream,true);
+  const ws=new WebSocket(`${wsBase()}/ws/group-call/${chatId}?token=${encodeURIComponent(token)}`);
+  gcSocket=ws;
+  ws.onmessage=async e=>{
+    const d=JSON.parse(e.data);
+    if(d.type==="room"){for(const p of d.peers){gcInfo.set(p.id,p);await gcOffer(p.id)}}
+    else if(d.type==="peer_joined"){gcInfo.set(d.peer.id,d.peer);toast(`${d.peer.display_name||d.peer.username} وارد تماس شد.`)}
+    else if(d.type==="signal")await gcHandleSignal(d.from,d.signal);
+    else if(d.type==="peer_left")gcClosePeer(d.peer_id);
+    else if(d.type==="error"){toast(d.message);leaveGroupCall()}
+  };
+  ws.onclose=()=>{if(gcSocket===ws)leaveGroupCall()};
+  ws.onerror=()=>toast("اتصال تماس گروهی برقرار نشد.");
+}
+function gcSend(target,signal){if(gcSocket?.readyState===WebSocket.OPEN)gcSocket.send(JSON.stringify({type:"signal",target,signal}))}
+function gcMakePeer(id){
+  if(gcPeers.has(id))return gcPeers.get(id);
+  const pc=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+  gcStream?.getTracks().forEach(t=>pc.addTrack(t,gcStream));
+  pc.onicecandidate=e=>{if(e.candidate)gcSend(id,{candidate:e.candidate})};
+  pc.ontrack=e=>{const info=gcInfo.get(id)||{};gcTile(id,info.display_name||info.username||"کاربر",e.streams[0],false)};
+  pc.onconnectionstatechange=()=>{if(["failed","closed"].includes(pc.connectionState))gcClosePeer(id)};
+  gcPeers.set(id,pc);return pc;
+}
+async function gcOffer(id){const pc=gcMakePeer(id);const offer=await pc.createOffer();await pc.setLocalDescription(offer);gcSend(id,{description:pc.localDescription})}
+async function gcHandleSignal(from,sig){
+  const pc=gcMakePeer(from);
+  if(sig.description){
+    await pc.setRemoteDescription(new RTCSessionDescription(sig.description));
+    if(sig.description.type==="offer"){const answer=await pc.createAnswer();await pc.setLocalDescription(answer);gcSend(from,{description:pc.localDescription})}
+  }else if(sig.candidate){try{await pc.addIceCandidate(new RTCIceCandidate(sig.candidate))}catch(err){console.warn(err)}}
+}
+function gcClosePeer(id){const pc=gcPeers.get(id);if(pc)pc.close();gcPeers.delete(id);gcInfo.delete(id);gcRemoveTile(id)}
+function leaveGroupCall(){
+  const ws=gcSocket;gcSocket=null;
+  if(ws){if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:"leave"}));ws.close()}
+  [...gcPeers.keys()].forEach(gcClosePeer);
+  gcStream?.getTracks().forEach(t=>t.stop());gcStream=null;gcChatId=null;
+  $("gcGrid").innerHTML="";$("groupCall").classList.add("hidden");
+}
+$("gcMic").onclick=()=>{const t=gcStream?.getAudioTracks()[0];if(!t)return;t.enabled=!t.enabled;$("gcMic").textContent=t.enabled?"میکروفون: روشن":"میکروفون: خاموش"};
+$("gcCam").onclick=()=>{const t=gcStream?.getVideoTracks()[0];if(!t)return;t.enabled=!t.enabled;$("gcCam").textContent=t.enabled?"دوربین: روشن":"دوربین: خاموش"};
+$("gcLeave").onclick=leaveGroupCall;
+$("groupCallBtn").onclick=()=>{
+  if(!activeChat){toast("ابتدا یک گفت‌وگو را انتخاب کنید.");return}
+  if(activeChat.kind==="channel"){toast("تماس گروهی در کانال‌ها فعال نیست.");return}
+  joinGroupCall(activeChat.id);
+};
+function showGroupInvite(d){
+  if(gcSocket)return;
+  const bar=$("gcInvite");
+  bar.innerHTML=`<span>${escapeHtml(d.by)} تماس تصویری گروهی را در «${escapeHtml(d.chat_name)}» شروع کرده است.</span><button class="primary" id="gcJoinInvite">پیوستن</button><button id="gcDismissInvite">بستن</button>`;
+  bar.classList.remove("hidden");
+  $("gcJoinInvite").onclick=()=>{bar.classList.add("hidden");joinGroupCall(d.chat_id)};
+  $("gcDismissInvite").onclick=()=>bar.classList.add("hidden");
+  clearTimeout(showGroupInvite.timer);
+  showGroupInvite.timer=setTimeout(()=>bar.classList.add("hidden"),30000);
+}
+
+// ---- Background push (works when the app/browser is closed, on HTTPS) ----
+function urlB64ToUint8Array(b64){
+  const pad="=".repeat((4-b64.length%4)%4);
+  const raw=atob((b64+pad).replace(/-/g,"+").replace(/_/g,"/"));
+  return Uint8Array.from(raw,c=>c.charCodeAt(0));
+}
+async function enablePush(){
+  if(!("serviceWorker" in navigator)||!("PushManager" in window)||!("Notification" in window)){toast("این مرورگر اعلان پس‌زمینه را پشتیبانی نمی‌کند.");return false}
+  if(Notification.permission!=="granted"){
+    const p=await Notification.requestPermission();
+    if(p!=="granted"){toast("اجازه نمایش اعلان داده نشد.");return false}
+  }
+  const reg=await navigator.serviceWorker.ready;
+  let sub=await reg.pushManager.getSubscription();
+  if(!sub){
+    const {key}=await api("/api/push/public-key");
+    sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:urlB64ToUint8Array(key)});
+  }
+  await api("/api/push/subscribe",{method:"POST",body:JSON.stringify(sub.toJSON())});
+  return true;
+}
+
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)markRead()});
