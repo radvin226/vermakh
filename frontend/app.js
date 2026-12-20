@@ -107,6 +107,7 @@ function initials(name){return (name||"W").trim().slice(0,1).toUpperCase()}
 function avatarHtml(user,cls="avatar"){if(user?.avatar_url)return `<div class="${cls}"><img src="${user.avatar_url}" alt=""></div>`;return `<div class="${cls}">${escapeHtml(initials(user?.display_name||user?.username))}</div>`}
 function escapeHtml(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function verified(user){return user?.verified?'<span class="verified-badge" title="حساب تأییدشده" aria-label="حساب تأییدشده"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="currentColor"/><path d="m6.8 12.2 3.2 3.1 7.3-7.1" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>':""}
+function rankChip(user){const r=user?.rank;return r?`<span class="rank-pill" title="مقام ${escapeHtml(r.title)}">${escapeHtml(r.insignia)} ${escapeHtml(r.title)}</span>`:""}
 function isAdmin(){return !!me?.is_admin}
 
 async function startApp(){
@@ -146,7 +147,7 @@ function renderUsers(source=users){
     const status=online?"آنلاین":(user.last_seen?`آخرین بازدید ${formatSeen(user.last_seen)}`:(user.tag||"کاربر ورماخ‌رسان"));
     const identity=`${user.is_bot?"🤖 بات":"کاربر"} · @${user.username||""} · شناسه: ${user.id}`;
     const callButton=user.is_bot?"":`<button class="call-user-btn" title="تماس با ${escapeHtml(user.display_name)}" aria-label="تماس صوتی">☎</button>`;
-    row.innerHTML=`<div class="avatar-wrap">${avatarHtml(user)}<span class="status-dot${online?" on":""}"></span></div><div class="row-main"><b>${escapeHtml(user.display_name)} ${user.is_bot?'<span class="bot-tag">بات</span>':""} ${verified(user)}</b><small class="user-identity">${escapeHtml(identity)}</small><small>${escapeHtml(status)}</small></div>${callButton}`;
+    row.innerHTML=`<div class="avatar-wrap">${avatarHtml(user)}<span class="status-dot${online?" on":""}"></span></div><div class="row-main"><b>${escapeHtml(user.display_name)} ${user.is_bot?'<span class="bot-tag">بات</span>':""} ${verified(user)}</b><small class="user-identity">${escapeHtml(identity)}</small><small>${escapeHtml(status)}</small>${rankChip(user)}</div>${callButton}`;
     row.onclick=()=>openDm(user.username);
     row.onkeydown=e=>{if(e.key==="Enter")openDm(user.username)};
     row.querySelector(".call-user-btn")?.addEventListener("click",e=>{e.stopPropagation();chooseCallMode(user)});
@@ -156,7 +157,7 @@ function renderUsers(source=users){
 function renderSelf(){
   $("detailAvatar").innerHTML=me.avatar_url?`<img src="${me.avatar_url}">`:escapeHtml(initials(me.display_name));
   $("detailName").innerHTML=`${escapeHtml(me.display_name)} ${verified(me)}`;
-  $("detailTag").textContent=me.tag||"کاربر ورماخ‌رسان";
+  $("detailTag").textContent=[me.rank?`${me.rank.insignia} ${me.rank.title}`:"",me.tag||"کاربر ورماخ‌رسان"].filter(Boolean).join(" · ");
   $("detailBio").textContent=me.bio||"هنوز بیوگرافی ثبت نشده است.";
 }
 function directPeer(chat){return users.find(u=>u.display_name===chat.name||u.username===chat.name)}
@@ -582,8 +583,17 @@ function showView(view){
     });return;
   }
   if(view==="profile"){profileModal();return}
+  if(view==="ranks"){ranksModal();return}
   if(view==="settings"){settingsModal();return}
   if(view==="admin"){adminModal();return}
+}
+async function ranksModal(){
+  try{
+    const data=await api("/api/ranks");
+    const rows=(data.ranks||[]).map((rank,index)=>`<div class="rank-row"><div class="rank-index">${index+1}</div><div class="rank-insignia">${escapeHtml(rank.insignia)}</div><div class="rank-copy"><b>${escapeHtml(rank.title)}</b><small>${rank.members?.length?`دارندگان: ${rank.members.map(escapeHtml).join("، ")}`:"هنوز دارنده‌ای برای این درجه معرفی نشده است."}</small></div></div>`).join("");
+    const conditions=(data.conditions||[]).map(item=>`<li>${escapeHtml(item)}</li>`).join("");
+    openModal(`<div class="ranks-heading"><span>🎖</span><div><h2>مقام‌ها و درجات</h2><p>فهرست کامل درجه‌ها و دارندگان اعلام‌شده</p></div></div><div class="rank-list">${rows}</div><section class="rank-conditions"><h3>🈷️ شرایط بالا رفتن درجه</h3><ol>${conditions}</ol></section>`,()=>{});
+  }catch(e){toast(e.message)}
 }
 function openModal(html,ready){$("modalContent").innerHTML=html;$("modalBackdrop").classList.remove("hidden");if(ready)ready()}
 function closeModal(){$("modalBackdrop").classList.add("hidden")}
@@ -1091,7 +1101,7 @@ async function openChatInfo(){
   let members=[];
   try{members=await api(`/api/chats/${chat.id}/members`)}catch(e){toast(e.message);return}
   const manage=!!chat.can_manage&&chat.kind!=="direct";
-  const rows=members.map(m=>`<div class="admin-user"><span><b>${escapeHtml(m.user.display_name)} ${verified(m.user)}</b><br><small>@${escapeHtml(m.user.username)}${m.creator?" · سازنده":""}${m.user.is_bot?" · 🤖":""}</small></span>${manage&&!m.creator&&m.user.id!==me.id?`<button data-kick="${m.user.id}">حذف</button><button data-ban="${m.user.id}">مسدود</button>`:""}</div>`).join("");
+  const rows=members.map(m=>`<div class="admin-user"><span><b>${escapeHtml(m.user.display_name)} ${verified(m.user)}</b><br><small>@${escapeHtml(m.user.username)}${m.creator?" · سازنده":""}${m.user.is_bot?" · 🤖":""}</small>${rankChip(m.user)}</span>${manage&&!m.creator&&m.user.id!==me.id?`<button data-kick="${m.user.id}">حذف</button><button data-ban="${m.user.id}">مسدود</button>`:""}</div>`).join("");
   openModal(`<h2>${escapeHtml(chat.name)}</h2><p class="tagline">${escapeHtml(chat.description||"")}</p>
     <div class="prefs-row"><button id="prefPin">${chat.pinned?"📌 برداشتن سنجاق":"📌 سنجاق کردن"}</button><button id="prefMute">${chat.muted?"🔔 روشن کردن اعلان":"🔕 بی‌صدا کردن"}</button></div>
     ${chat.e2ee_enabled?`<p class="security-note">🔒 رمزنگاری سرتاسری روشن است. متن پیام‌ها روی سرور قابل خواندن نیست؛ پیوست‌ها و پیش‌نمایش لینک در این حالت غیرفعال‌اند.</p>`:`<div class="prefs-row"><button id="enableE2EE">🔒 فعال‌سازی رمزنگاری سرتاسری</button></div>`}

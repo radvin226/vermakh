@@ -381,6 +381,42 @@ def chat_manager(chat, user) -> bool:
 def is_admin(user: User) -> bool:
     return user.role in ("founder", "owner")
 
+
+# درجات و دارندگان اعلام‌شده برای بخش «مقام‌ها».
+# شناسه‌ها با username یا display_name کاربر (بدون حساسیت به بزرگی حروف) تطبیق داده می‌شوند.
+USER_RANKS = [
+    {"id": "soldier-zero", "title": "سرباز صفر", "insignia": "⚡️⚡️", "members": []},
+    {"id": "sergeant", "title": "گروهبان", "insignia": "⚡️⭐️⚡️", "members": []},
+    {"id": "first-sergeant", "title": "گروهبان اول", "insignia": "⚡️🌟⚡️", "members": []},
+    {"id": "second-lieutenant", "title": "ستوان دوم", "insignia": "⭐️⚡️⭐️", "members": []},
+    {"id": "lieutenant", "title": "ستوان", "insignia": "⭐️⭐️⭐️", "members": []},
+    {"id": "second-colonel", "title": "کلونل دوم", "insignia": "🌟⚡️🌟", "members": []},
+    {"id": "colonel-rank", "title": "کلونل", "insignia": "🌟🌟🌟", "members": []},
+    {"id": "general", "title": "ژنرال", "insignia": "✳️✳️", "members": ["sina", "good man", "Aryan"]},
+    {"id": "brigadier-general", "title": "بریجدر ژنرال", "insignia": "✳️❇️✳️", "members": []},
+    {"id": "second-marshal", "title": "مارشال دوم", "insignia": "✴️✴️", "members": []},
+    {"id": "marshal", "title": "مارشال", "insignia": "✴️🌟✴️", "members": []},
+    {"id": "field-marshal", "title": "فیلد مارشال", "insignia": "⭐️⭐️⭐️⭐️⭐️", "members": []},
+    {"id": "full-field-marshal", "title": "فیلد مارشال تمام", "insignia": "⭐️⭐️🌟🌟⭐️⭐️", "members": ["akbari", "Radvin"]},
+    {"id": "reich-marshal", "title": "رایش مارشال", "insignia": "🌟🌟🌟🌟🌟🌟", "members": []},
+    {"id": "reich-marshal-chancellor", "title": "رایش مارشال و صدر اعظم", "insignia": "🌟🌟🌟🌟🌟🌟🔶", "members": ["roham", "colonel", "kamyar"]},
+    {"id": "leader", "title": "پیشوا", "insignia": "⛎", "members": ["sam"]},
+]
+PROMOTION_CONDITIONS = [
+    "نمره درسی مطالعاتتون عالی باشه و روند رشد گروه رو بالا ببرید",
+    "فعالیت کنید تو گروه",
+    "با اعتماد باشی خایمالی کسی رو نکنید",
+]
+
+
+def rank_for_user(user: User) -> Optional[dict]:
+    names = {str(user.username or "").strip().casefold(), str(user.display_name or "").strip().casefold()}
+    for rank in USER_RANKS:
+        if any(str(member).strip().casefold() in names for member in rank["members"]):
+            return {"id": rank["id"], "title": rank["title"], "insignia": rank["insignia"]}
+    return None
+
+
 def require_admin(user: User):
     if not is_admin(user):
         raise HTTPException(status_code=403, detail="این دسترسی فقط برای Radvin و مالک برنامه است.")
@@ -416,6 +452,7 @@ def user_payload(user: User, viewer_id: Optional[int] = None, db: Optional[Sessi
         "warning_count": int(user.warning_count or 0), "muted_until": user.muted_until.isoformat() if user.muted_until else None,
         "banned": bool(user.banned),
         "is_bot": bool(user.is_bot),
+        "rank": rank_for_user(user),
         "online": bool(is_online) if visible else False,
         "last_seen": user.last_seen.isoformat() if visible and user.last_seen else None,
         "created_at": user.created_at.isoformat() if user.created_at else None,
@@ -609,7 +646,7 @@ def seed_data():
 
 seed_data()
 
-app = FastAPI(title="WORMAKH RASAN API", version="2.6.1")
+app = FastAPI(title="WORMAKH RASAN API", version="2.6.2")
 app.add_middleware(
     CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
     allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
@@ -662,7 +699,7 @@ class CourtVerdictIn(BaseModel):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "WORMAKH RASAN", "version": "2.6.0"}
+    return {"ok": True, "service": "WORMAKH RASAN", "version": "2.6.2"}
 
 FAILED_LOGINS: dict[str, list[float]] = {}
 
@@ -758,6 +795,10 @@ async def list_users(user: User = Depends(get_current_user), db: Session = Depen
     users = db.query(User).order_by(User.id.asc()).all()
     online_ids = await _online_user_ids()
     return [user_payload(u, user.id, db, online_ids) for u in users]
+
+@app.get("/api/ranks")
+def list_ranks(user: User = Depends(get_current_user)):
+    return {"ranks": USER_RANKS, "conditions": PROMOTION_CONDITIONS}
 
 @app.get("/api/users/search")
 async def search_users(q: str = "", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
